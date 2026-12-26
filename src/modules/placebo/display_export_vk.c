@@ -340,6 +340,8 @@ int placebo_export_vk_create_image(
     VkExportMemoryAllocateInfo export_info;
     VkMemoryAllocateInfo alloc;
     VkResult result;
+    uint32_t families[8];
+    uint32_t nfamilies = 0;
     int type;
 
     memset(&external, 0, sizeof(external));
@@ -359,6 +361,16 @@ int placebo_export_vk_create_image(
     image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
     image_info.usage = k_usage;
     image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    /* On a device with several queue families, libplacebo expects a wrapped
+       image to be concurrent between all of them. Its ownership transfers to
+       and from the external family are only valid then. */
+    for (int i = 0; i < vk->num_queues && nfamilies < sizeof(families) / sizeof(families[0]); i++)
+        families[nfamilies++] = vk->queues[i].index;
+    if (nfamilies > 1) {
+        image_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        image_info.queueFamilyIndexCount = nfamilies;
+        image_info.pQueueFamilyIndices = families;
+    }
     image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     result = s_procs.create_image(vk->device, &image_info, NULL, &slot->image);
     if (result != VK_SUCCESS)
