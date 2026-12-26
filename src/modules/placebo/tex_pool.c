@@ -33,7 +33,7 @@
 
 /* Idle textures beyond the byte limit are destroyed, oldest first. Ones idle for
    longer than IDLE_MS are destroyed when a request finds no texture to reuse. */
-#define MAX_IDLE_BYTES ((size_t) 768 << 20)
+#define MAX_IDLE_BYTES ((size_t) 256 << 20)
 #define IDLE_MS 5000
 
 /* Marks a pool_entry, so a texture whose user data is some other pointer, which
