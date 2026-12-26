@@ -1620,6 +1620,12 @@ static int producer_open(
             AVDictionaryEntry *hwaccel = av_dict_get(params, "hwaccel", NULL, 0);
             AVDictionaryEntry *hwaccel_device = av_dict_get(params, "hwaccel_device", NULL, 0);
             const char *hwaccel_env = getenv("MLT_AVFORMAT_HWACCEL");
+            /* An application can choose the decoder for its own process only. The
+               environment variable is inherited by every program it starts. */
+            const char *hwaccel_global = mlt_properties_get(mlt_global_properties(),
+                                                            "avformat.hwaccel");
+            if (hwaccel_global && hwaccel_global[0])
+                hwaccel_env = hwaccel_global;
             const char *pps_env = getenv("MLT_AVFORMAT_HWACCEL_PPS");
 
             if (pps_env && self->video_index >= 0 && !test_open) {
