@@ -50,3 +50,5 @@ install(FILES
   resolution_scale.yml
   DESTINATION ${MLT_INSTALL_DATA_DIR}/frei0r
 )
+
+install(DIRECTORY gpu DESTINATION ${MLT_INSTALL_DATA_DIR}/frei0r)

@@ -19,6 +19,8 @@
  */
 #include "frei0r_helper.h"
 #include <frei0r.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -81,28 +83,18 @@ static int f0r_update2_slice(int id, int index, int count, void *context)
     return 0;
 }
 
-int process_frei0r_item(mlt_service service,
-                        mlt_position position,
-                        double time,
-                        int length,
-                        mlt_frame frame,
-                        uint8_t **image,
-                        int *width,
-                        int *height)
+/* Give the instance the parameters for this position. */
+static void set_params(mlt_service service,
+                       f0r_instance_t inst,
+                       mlt_frame frame,
+                       mlt_position position,
+                       int length,
+                       double scale,
+                       f0r_plugin_info_t *info)
 {
-    int i = 0;
+    int i;
     mlt_properties prop = MLT_SERVICE_PROPERTIES(service);
     mlt_properties frame_properties = MLT_FRAME_PROPERTIES(frame);
-    f0r_instance_t (*f0r_construct)(unsigned int, unsigned int)
-        = mlt_properties_get_data(prop, "f0r_construct", NULL);
-    if (!f0r_construct) {
-        return -1;
-    }
-    void (*f0r_update)(f0r_instance_t instance,
-                       double time,
-                       const uint32_t *inframe,
-                       uint32_t *outframe)
-        = mlt_properties_get_data(prop, "f0r_update", NULL);
     void (*f0r_get_plugin_info)(f0r_plugin_info_t *)
         = mlt_properties_get_data(prop, "f0r_get_plugin_info", NULL);
     void (*f0r_get_param_info)(f0r_param_info_t * info, int param_index)
@@ -111,76 +103,14 @@ int process_frei0r_item(mlt_service service,
         = mlt_properties_get_data(prop, "f0r_set_param_value", NULL);
     void (*f0r_get_param_value)(f0r_instance_t instance, f0r_param_t param, int param_index)
         = mlt_properties_get_data(prop, "f0r_get_param_value", NULL);
-    void (*f0r_update2)(f0r_instance_t instance,
-                        double time,
-                        const uint32_t *inframe1,
-                        const uint32_t *inframe2,
-                        const uint32_t *inframe3,
-                        uint32_t *outframe)
-        = mlt_properties_get_data(prop, "f0r_update2", NULL);
     mlt_service_type type = mlt_service_identify(service);
-    int not_thread_safe = mlt_properties_get_int(prop, "_not_thread_safe");
-    int slice_count = mlt_properties_get(prop, "threads") ? mlt_properties_get_int(prop, "threads")
-                                                          : -1;
     const char *service_name = mlt_properties_get(prop, "mlt_service");
     int is_cairoblend = service_name && !strcmp("frei0r.cairoblend", service_name);
-    double scale = mlt_profile_scale_width(mlt_service_profile(service), *width);
     mlt_properties scale_map = mlt_properties_get_data(prop, "_resolution_scale", NULL);
 
-    // Determine the number of slices and slice height
-    if (slice_count == 0) {
-        slice_count = mlt_slices_count_normal();
-    } else {
-        slice_count = CLAMP(slice_count, 1, mlt_slices_count_normal());
-    }
-    // Reduce the slice count until the height is a multiple of slices
-    while (slice_count > 1 && (*height % slice_count)) {
-        --slice_count;
-    }
-    int slice_height = *height / slice_count;
-
-    // Use width and height in the frei0r instance key
-    char ctorname[1024] = "";
-    if (not_thread_safe)
-        sprintf(ctorname, "_ctor-");
-    else
-#ifdef _WIN32
-        sprintf(ctorname, "_ctor-%lu", GetCurrentThreadId());
-#else
-        sprintf(ctorname, "_ctor-%p", (void *) pthread_self());
-#endif
-
-    mlt_service_lock(service);
-
-    mlt_properties ctor = mlt_properties_get_data(prop, ctorname, NULL);
-    if (!ctor || mlt_properties_get_int(ctor, "width") != *width
-        || mlt_properties_get_int(ctor, "height") != slice_height) {
-        mlt_properties_clear(prop, ctorname);
-        ctor = mlt_properties_new();
-        f0r_instance_t new_inst = f0r_construct(*width, slice_height);
-        mlt_properties_set_int(ctor, "width", *width);
-        mlt_properties_set_int(ctor, "height", slice_height);
-        mlt_properties_set_data(ctor,
-                                "inst",
-                                new_inst,
-                                0,
-                                mlt_properties_get_data(prop, "f0r_destruct", NULL),
-                                NULL);
-        mlt_properties_set_data(prop, ctorname, ctor, 0, (mlt_destructor) mlt_properties_close, NULL);
-    }
-    f0r_instance_t inst = mlt_properties_get_data(ctor, "inst", NULL);
-    if (!inst) {
-        mlt_service_unlock(service);
-        return -1;
-    }
-    if (!not_thread_safe && slice_count == 1)
-        mlt_service_unlock(service);
-
-    f0r_plugin_info_t info;
-    memset(&info, 0, sizeof(info));
     if (f0r_get_plugin_info) {
-        f0r_get_plugin_info(&info);
-        for (i = 0; i < info.num_params; i++) {
+        f0r_get_plugin_info(info);
+        for (i = 0; i < info->num_params; i++) {
             prop = MLT_SERVICE_PROPERTIES(service);
             f0r_param_info_t pinfo;
             f0r_get_param_info(&pinfo, i);
@@ -261,6 +191,91 @@ int process_frei0r_item(mlt_service service,
             }
         }
     }
+}
+
+int process_frei0r_item(mlt_service service,
+                        mlt_position position,
+                        double time,
+                        int length,
+                        mlt_frame frame,
+                        uint8_t **image,
+                        int *width,
+                        int *height)
+{
+    mlt_properties prop = MLT_SERVICE_PROPERTIES(service);
+    f0r_instance_t (*f0r_construct)(unsigned int, unsigned int)
+        = mlt_properties_get_data(prop, "f0r_construct", NULL);
+    if (!f0r_construct) {
+        return -1;
+    }
+    void (*f0r_update)(f0r_instance_t instance,
+                       double time,
+                       const uint32_t *inframe,
+                       uint32_t *outframe) = mlt_properties_get_data(prop, "f0r_update", NULL);
+    void (*f0r_update2)(f0r_instance_t instance,
+                        double time,
+                        const uint32_t *inframe1,
+                        const uint32_t *inframe2,
+                        const uint32_t *inframe3,
+                        uint32_t *outframe) = mlt_properties_get_data(prop, "f0r_update2", NULL);
+    mlt_service_type type = mlt_service_identify(service);
+    int not_thread_safe = mlt_properties_get_int(prop, "_not_thread_safe");
+    int slice_count = mlt_properties_get(prop, "threads") ? mlt_properties_get_int(prop, "threads")
+                                                          : -1;
+    double scale = mlt_profile_scale_width(mlt_service_profile(service), *width);
+
+    // Determine the number of slices and slice height
+    if (slice_count == 0) {
+        slice_count = mlt_slices_count_normal();
+    } else {
+        slice_count = CLAMP(slice_count, 1, mlt_slices_count_normal());
+    }
+    // Reduce the slice count until the height is a multiple of slices
+    while (slice_count > 1 && (*height % slice_count)) {
+        --slice_count;
+    }
+    int slice_height = *height / slice_count;
+
+    // Use width and height in the frei0r instance key
+    char ctorname[1024] = "";
+    if (not_thread_safe)
+        sprintf(ctorname, "_ctor-");
+    else
+#ifdef _WIN32
+        sprintf(ctorname, "_ctor-%lu", GetCurrentThreadId());
+#else
+        sprintf(ctorname, "_ctor-%p", (void *) pthread_self());
+#endif
+
+    mlt_service_lock(service);
+
+    mlt_properties ctor = mlt_properties_get_data(prop, ctorname, NULL);
+    if (!ctor || mlt_properties_get_int(ctor, "width") != *width
+        || mlt_properties_get_int(ctor, "height") != slice_height) {
+        mlt_properties_clear(prop, ctorname);
+        ctor = mlt_properties_new();
+        f0r_instance_t new_inst = f0r_construct(*width, slice_height);
+        mlt_properties_set_int(ctor, "width", *width);
+        mlt_properties_set_int(ctor, "height", slice_height);
+        mlt_properties_set_data(ctor,
+                                "inst",
+                                new_inst,
+                                0,
+                                mlt_properties_get_data(prop, "f0r_destruct", NULL),
+                                NULL);
+        mlt_properties_set_data(prop, ctorname, ctor, 0, (mlt_destructor) mlt_properties_close, NULL);
+    }
+    f0r_instance_t inst = mlt_properties_get_data(ctor, "inst", NULL);
+    if (!inst) {
+        mlt_service_unlock(service);
+        return -1;
+    }
+    if (!not_thread_safe && slice_count == 1)
+        mlt_service_unlock(service);
+
+    f0r_plugin_info_t info;
+    memset(&info, 0, sizeof(info));
+    set_params(service, inst, frame, position, length, scale, &info);
 
     int video_area = *width * *height;
     uint32_t *result = mlt_pool_alloc(video_area * sizeof(uint32_t));
@@ -353,4 +368,128 @@ void destruct(mlt_properties prop)
 
     if (handle && dlclose)
         dlclose(handle);
+}
+
+/* The text of a file, or NULL. */
+static char *read_text(const char *path)
+{
+    FILE *file = mlt_fopen(path, "rb");
+    char *text = NULL;
+    long size;
+
+    if (!file)
+        return NULL;
+    if (!fseek(file, 0, SEEK_END) && (size = ftell(file)) > 0 && !fseek(file, 0, SEEK_SET)
+        && (text = calloc(1, size + 1)) && fread(text, 1, size, file) != (size_t) size) {
+        free(text);
+        text = NULL;
+    }
+    fclose(file);
+    return text;
+}
+
+int process_frei0r_gpu(mlt_service service,
+                       const placebo_compose *gpu,
+                       mlt_frame frame,
+                       mlt_position position,
+                       int length,
+                       mlt_image_format requested,
+                       uint8_t **image,
+                       mlt_image_format *format,
+                       int width)
+{
+    mlt_properties prop = MLT_SERVICE_PROPERTIES(service);
+    const char *glsl = mlt_properties_get_data(prop, "_gpu_shader", NULL);
+    f0r_instance_t (*f0r_construct)(unsigned int, unsigned int)
+        = mlt_properties_get_data(prop, "f0r_construct", NULL);
+    void (*f0r_get_param_info)(f0r_param_info_t *info, int param_index)
+        = mlt_properties_get_data(prop, "f0r_get_param_info", NULL);
+    void (*f0r_get_param_value)(f0r_instance_t instance, f0r_param_t param, int param_index)
+        = mlt_properties_get_data(prop, "f0r_get_param_value", NULL);
+    f0r_plugin_info_t info;
+    float params[16] = {0};
+    int passes = 1;
+
+    if (!glsl || !f0r_construct || !f0r_get_param_info || !f0r_get_param_value)
+        return 1;
+    memset(&info, 0, sizeof(info));
+    mlt_service_lock(service);
+    /* The plugin itself reads the parameters and knows their defaults. It draws
+       nothing, so a small instance is enough. */
+    f0r_instance_t inst = mlt_properties_get_data(prop, "_gpu_instance", NULL);
+    if (!inst) {
+        inst = f0r_construct(16, 16);
+        mlt_properties_set_data(prop,
+                                "_gpu_instance",
+                                inst,
+                                0,
+                                mlt_properties_get_data(prop, "f0r_destruct", NULL),
+                                NULL);
+    }
+    if (inst) {
+        set_params(service,
+                   inst,
+                   frame,
+                   position,
+                   length,
+                   mlt_profile_scale_width(mlt_service_profile(service), width),
+                   &info);
+        for (int i = 0; i < info.num_params && i < 16; i++) {
+            f0r_param_info_t param;
+            f0r_get_param_info(&param, i);
+            if (param.type == F0R_PARAM_DOUBLE || param.type == F0R_PARAM_BOOL) {
+                double value = 0;
+                f0r_get_param_value(inst, &value, i);
+                params[i] = value;
+            }
+        }
+    }
+    mlt_service_unlock(service);
+    if (!inst)
+        return 1;
+    /* "// passes: 2" in the file */
+    const char *line = strstr(glsl, "// passes:");
+    if (line)
+        passes = CLAMP(atoi(line + strlen("// passes:")), 1, 4);
+    return gpu->shader(frame,
+                       glsl,
+                       passes,
+                       params,
+                       CLAMP(info.num_params, 0, 16),
+                       (unsigned int) position,
+                       1,
+                       requested,
+                       image,
+                       format);
+}
+
+const placebo_compose *frei0r_gpu(mlt_service service, mlt_frame frame, mlt_image_format format)
+{
+    mlt_properties prop = MLT_SERVICE_PROPERTIES(service);
+    const placebo_compose *gpu = placebo_compose_wanted(frame, format);
+
+    if (!gpu)
+        return NULL;
+    mlt_service_lock(service);
+    if (!mlt_properties_get_int(prop, "_gpu_looked")) {
+        const char *name = mlt_properties_get(prop, "mlt_service");
+        const char *dot = name ? strchr(name, '.') : NULL;
+        char path[PATH_MAX];
+        mlt_properties_set_int(prop, "_gpu_looked", 1);
+        if (dot
+            && snprintf(path,
+                        sizeof(path),
+                        "%s/frei0r/gpu/%s.glsl",
+                        mlt_environment("MLT_DATA"),
+                        dot + 1)
+                   < (int) sizeof(path)) {
+            char *text = read_text(path);
+            if (text)
+                mlt_properties_set_data(prop, "_gpu_shader", text, 0, free, NULL);
+        }
+    }
+    if (!mlt_properties_get_data(prop, "_gpu_shader", NULL))
+        gpu = NULL;
+    mlt_service_unlock(service);
+    return gpu;
 }

@@ -126,9 +126,27 @@ static int filter_get_image(mlt_frame frame,
     }
 
     // Normal processing for non-rgba64 or non-alpha-only filters
+    int error;
+    const mlt_image_format requested = *format;
+    const placebo_compose *gpu = frei0r_gpu(MLT_FILTER_SERVICE(filter), frame, requested);
+    if (gpu) {
+        error = gpu->get_image(frame, image, format, width, height);
+        if (!error
+            && !process_frei0r_gpu(MLT_FILTER_SERVICE(filter),
+                                   gpu,
+                                   frame,
+                                   mlt_filter_get_position(filter, frame),
+                                   mlt_filter_get_length2(filter, frame),
+                                   requested,
+                                   image,
+                                   format,
+                                   *width))
+            return 0;
+        // Use the plugin itself. The frame converts the image it already has.
+    }
     *format = mlt_image_rgba;
     mlt_log_debug(MLT_FILTER_SERVICE(filter), "frei0r %dx%d\n", *width, *height);
-    int error = mlt_frame_get_image(frame, image, format, width, height, 1);
+    error = mlt_frame_get_image(frame, image, format, width, height, 1);
 
     if (error == 0 && *image) {
         mlt_position position = mlt_filter_get_position(filter, frame);

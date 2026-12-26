@@ -17,6 +17,7 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
+#include "../placebo/compose_api.h"
 #include <framework/mlt.h>
 
 int process_frei0r_item(mlt_service,
@@ -27,5 +28,19 @@ int process_frei0r_item(mlt_service,
                         uint8_t **image,
                         int *width,
                         int *height);
+/* The GPU interface when the caller wants a GPU image and there is a GPU version
+   of this plugin: a shader in the gpu folder of this module's data, else NULL. */
+const placebo_compose *frei0r_gpu(mlt_service service, mlt_frame frame, mlt_image_format format);
+/* Run that version on the GPU image of the frame. Returns 0 on success; on
+   failure the image is untouched. */
+int process_frei0r_gpu(mlt_service service,
+                       const placebo_compose *gpu,
+                       mlt_frame frame,
+                       mlt_position position,
+                       int length,
+                       mlt_image_format requested,
+                       uint8_t **image,
+                       mlt_image_format *format,
+                       int width);
 void destruct(mlt_properties prop);
 extern const char *CAIROBLEND_MODE_PROPERTY;
