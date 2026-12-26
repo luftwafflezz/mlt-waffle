@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "../placebo/compose_api.h"
 #include "image_proc.h"
 
 #include <framework/mlt_filter.h>
@@ -51,6 +52,31 @@ static int filter_get_image(mlt_frame frame,
         // Nothing to blur
         error = mlt_frame_get_image(frame, image, format, width, height, writable);
     } else {
+        // Each pixel reads the whole length of the blur, so a very wide one is
+        // left to the CPU, where it costs the same as a small one.
+        const float params[] = {hradius, vradius, preserve_alpha};
+        if (hradius <= 128 && vradius <= 128
+            && placebo_compose_effect(
+                frame,
+                "vec4 effect(ivec2 p) {\n"
+                "    ivec2 way = pass == 0 ? ivec2(1, 0) : ivec2(0, 1);\n"
+                "    int limit = pass == 0 ? size.x : size.y;\n"
+                "    int radius = min(int(pass == 0 ? P0 : P1), limit / 2);\n"
+                "    vec4 sum = vec4(0.0);\n"
+                "    for (int i = -radius; i <= radius; i++)\n"
+                "        sum += source(clamp(p + i * way, ivec2(0), size - 1));\n"
+                "    sum /= float(2 * radius + 1);\n"
+                "    return P2 != 0.0 ? vec4(sum.rgb, source(p).a) : sum;\n"
+                "}\n",
+                2,
+                params,
+                3,
+                image,
+                format,
+                width,
+                height))
+            return 0;
+
         // Get the image
         if (*format != mlt_image_rgba64) {
             *format = mlt_image_rgba;

@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "../placebo/compose_api.h"
 #include <framework/mlt_filter.h>
 #include <framework/mlt_frame.h>
 
@@ -35,6 +36,22 @@ static int filter_get_image(mlt_frame frame,
                             int *height,
                             int writable)
 {
+    float params[16] = {0};
+    params[15] = placebo_compose_is_601(frame);
+    if (placebo_compose_effect(frame,
+                               PLACEBO_COMPOSE_YUV "vec4 effect(ivec2 p) {\n"
+                                                   "    vec4 c = source(p);\n"
+                                                   "    return vec4(vec3(to_yuv(c.rgb).x), c.a);\n"
+                                                   "}\n",
+                               1,
+                               params,
+                               16,
+                               image,
+                               format,
+                               width,
+                               height))
+        return 0;
+
     *format = mlt_image_yuv422;
     int error = mlt_frame_get_image(frame, image, format, width, height, 1);
     if (error == 0) {

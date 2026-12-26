@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "../placebo/compose_api.h"
 #include <framework/mlt_filter.h>
 #include <framework/mlt_frame.h>
 #include <framework/mlt_slices.h>
@@ -86,6 +87,30 @@ static int filter_get_image(mlt_frame frame,
     mlt_properties properties = MLT_FILTER_PROPERTIES(filter);
     mlt_position position = mlt_filter_get_position(filter, frame);
     mlt_position length = mlt_filter_get_length2(filter, frame);
+
+    float params[16] = {mlt_properties_anim_get_double(properties, "gamma", position, length)};
+    params[15] = placebo_compose_is_601(frame);
+    // The curve is applied to limited range luma as it is stored.
+    if (params[0] > 0
+        && placebo_compose_effect(frame,
+                                  PLACEBO_COMPOSE_YUV
+                                  "vec4 effect(ivec2 p) {\n"
+                                  "    vec4 c = source(p);\n"
+                                  "    if (P0 == 1.0)\n"
+                                  "        return c;\n"
+                                  "    vec3 yuv = to_yuv(c.rgb);\n"
+                                  "    float y = round(yuv.x * 219.0 + 16.0) / 255.0;\n"
+                                  "    yuv.x = (floor(pow(y, 1.0 / P0) * 255.0) - 16.0) / 219.0;\n"
+                                  "    return vec4(to_rgb(yuv), c.a);\n"
+                                  "}\n",
+                                  1,
+                                  params,
+                                  16,
+                                  image,
+                                  format,
+                                  width,
+                                  height))
+        return 0;
 
     *format = mlt_image_yuv422;
     int error = mlt_frame_get_image(frame, image, format, width, height, 1);

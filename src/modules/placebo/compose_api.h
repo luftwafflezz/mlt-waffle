@@ -142,4 +142,52 @@ static inline const placebo_compose *placebo_compose_wanted(mlt_frame frame, mlt
     return compose && compose->wanted(frame, format) ? compose : NULL;
 }
 
+/* Run a simple effect on the GPU, if the caller wants a GPU image: get the image
+   of the frame and replace it by what the shader makes of it. Returns 1 when that
+   is done. Otherwise the caller gets the image as usual and does the work itself;
+   *format is one it can ask for. */
+static inline int placebo_compose_effect(mlt_frame frame,
+                                         const char *glsl,
+                                         int passes,
+                                         const float *params,
+                                         int param_count,
+                                         uint8_t **image,
+                                         mlt_image_format *format,
+                                         int *width,
+                                         int *height)
+{
+    const mlt_image_format requested = *format;
+    const placebo_compose *gpu = placebo_compose_wanted(frame, requested);
+
+    if (!gpu)
+        return 0;
+    if (!gpu->get_image(frame, image, format, width, height)
+        && !gpu->shader(frame, glsl, passes, params, param_count, 0, 1, requested, image, format))
+        return 1;
+    *format = mlt_image_rgba;
+    return 0;
+}
+
+/* GLSL to_yuv() and to_rgb() for effects that are defined on Y'CbCr. P15 is not 0
+   for BT.601. Luma is 0 to 1 and chroma -0.5 to 0.5. */
+#define PLACEBO_COMPOSE_YUV \
+    "vec2 k() { return P15 != 0.0 ? vec2(0.299, 0.114) : vec2(0.2126, 0.0722); }\n" \
+    "vec3 to_yuv(vec3 c) {\n" \
+    "    float y = dot(c, vec3(k().x, 1.0 - k().x - k().y, k().y));\n" \
+    "    return vec3(y, (c.b - y) / (2.0 - 2.0 * k().y), (c.r - y) / (2.0 - 2.0 * k().x));\n" \
+    "}\n" \
+    "vec3 to_rgb(vec3 c) {\n" \
+    "    float r = c.x + (2.0 - 2.0 * k().x) * c.z;\n" \
+    "    float b = c.x + (2.0 - 2.0 * k().y) * c.y;\n" \
+    "    return clamp(vec3(r, (c.x - k().x * r - k().y * b) / (1.0 - k().x - k().y), b),\n" \
+    "                 0.0, 1.0);\n" \
+    "}\n"
+
+/* Whether the CPU version of the frame's image would be BT.601 */
+static inline int placebo_compose_is_601(mlt_frame frame)
+{
+    const int colorspace = mlt_properties_get_int(MLT_FRAME_PROPERTIES(frame), "colorspace");
+    return colorspace == 601 || colorspace == 170 || colorspace == 470;
+}
+
 #endif /* PLACEBO_COMPOSE_API_H */

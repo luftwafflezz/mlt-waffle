@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "../placebo/compose_api.h"
 #include <framework/mlt_filter.h>
 #include <framework/mlt_frame.h>
 #include <framework/mlt_slices.h>
@@ -66,6 +67,34 @@ static int filter_get_image(mlt_frame frame,
 {
     // Get the filter
     mlt_filter filter = mlt_frame_pop_service(frame);
+
+    mlt_properties filter_properties = MLT_FILTER_PROPERTIES(filter);
+    mlt_position filter_position = mlt_filter_get_position(filter, frame);
+    mlt_position filter_length = mlt_filter_get_length2(filter, frame);
+    float params[16] = {(uint8_t) mlt_properties_anim_get_int(filter_properties,
+                                                              "u",
+                                                              filter_position,
+                                                              filter_length),
+                        (uint8_t) mlt_properties_anim_get_int(filter_properties,
+                                                              "v",
+                                                              filter_position,
+                                                              filter_length)};
+    params[15] = placebo_compose_is_601(frame);
+    if (placebo_compose_effect(frame,
+                               PLACEBO_COMPOSE_YUV
+                               "vec4 effect(ivec2 p) {\n"
+                               "    vec4 c = source(p);\n"
+                               "    vec2 tone = (vec2(P0, P1) - 128.0) / 224.0;\n"
+                               "    return vec4(to_rgb(vec3(to_yuv(c.rgb).x, tone)), c.a);\n"
+                               "}\n",
+                               1,
+                               params,
+                               16,
+                               image,
+                               format,
+                               width,
+                               height))
+        return 0;
 
     // Get the image
     *format = mlt_image_yuv422;

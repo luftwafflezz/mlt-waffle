@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "../placebo/compose_api.h"
 #include <framework/mlt.h>
 #include <math.h>
 #include <stdlib.h>
@@ -416,6 +417,42 @@ static int filter_get_image(mlt_frame frame,
 {
     mlt_filter filter = (mlt_filter) mlt_frame_pop_service(frame);
     int error = 0;
+    mlt_properties properties = MLT_FILTER_PROPERTIES(filter);
+    mlt_position position = mlt_filter_get_position(filter, frame);
+    mlt_position length = mlt_filter_get_length2(filter, frame);
+    static const char *names[] = {"lift_r",
+                                  "lift_g",
+                                  "lift_b",
+                                  "gamma_r",
+                                  "gamma_g",
+                                  "gamma_b",
+                                  "gain_r",
+                                  "gain_g",
+                                  "gain_b"};
+    float params[9];
+
+    for (int i = 0; i < 9; i++)
+        params[i] = mlt_properties_anim_get_double(properties, names[i], position, length);
+    if (params[3] > 0 && params[4] > 0 && params[5] > 0
+        && placebo_compose_effect(frame,
+                                  "vec4 effect(ivec2 p) {\n"
+                                  "    vec4 c = source(p);\n"
+                                  "    vec3 lift = vec3(P0, P1, P2);\n"
+                                  "    vec3 gamma = vec3(P3, P4, P5);\n"
+                                  "    vec3 gain = vec3(P6, P7, P8);\n"
+                                  "    vec3 v = pow(c.rgb, vec3(1.0 / 2.2));\n"
+                                  "    v = max(v + lift * (1.0 - v), 0.0);\n"
+                                  "    v = pow(v, 2.2 / gamma) * pow(gain, 1.0 / gamma);\n"
+                                  "    return vec4(clamp(v, 0.0, 1.0), c.a);\n"
+                                  "}\n",
+                                  1,
+                                  params,
+                                  9,
+                                  image,
+                                  format,
+                                  width,
+                                  height))
+        return 0;
 
     // Change the format if necessary
     switch (*format) {
