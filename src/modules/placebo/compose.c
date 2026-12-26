@@ -88,26 +88,136 @@ static const char *k_header_bottom
 /* The blended result is mixed in by opacity and by how much of the pixel the
    top image covers, for every mode. For the plain mode this is the same as
    scaling the source. */
-static const char *k_body
-    = "#ifdef HAS_BOTTOM                                      \n"
-      "vec4 dst = premultiply(texelFetch(bottom_tex, ivec2(floor(pos)), 0));\n"
-      "#else                                                  \n"
-      "vec4 dst = premultiply(background);                    \n"
-      "#endif                                                 \n"
-      "vec2 size = vec2(textureSize(top_tex, 0));             \n"
-      "float cover;                                           \n"
-      "vec4 src;                                              \n"
-      "if (sampling == 0) {                                   \n"
-      "    cover = all(greaterThanEqual(pt, vec2(0.0))) && all(lessThan(pt, size)) ? 1.0 : 0.0;\n"
-      "    src = texel(ivec2(floor(pt)));                     \n"
-      "} else {                                               \n"
-      "    vec2 lo = clamp(pt / slope + 0.5, 0.0, 1.0);       \n"
-      "    vec2 hi = clamp((size - pt) / slope + 0.5, 0.0, 1.0);\n"
-      "    cover = lo.x * lo.y * hi.x * hi.y;                 \n"
-      "    src = sampling == 2 ? bicubic(pt) : bilinear(pt);  \n"
+#define BODY_BOTTOM \
+    "#ifdef HAS_BOTTOM                                      \n" \
+    "vec4 dst = premultiply(texelFetch(bottom_tex, ivec2(floor(pos)), 0));\n" \
+    "#else                                                  \n" \
+    "vec4 dst = premultiply(background);                    \n" \
+    "#endif                                                 \n" \
+    "vec2 size = vec2(textureSize(top_tex, 0));             \n" \
+    "float cover;                                           \n" \
+    "vec4 src;                                              \n"
+
+#define BODY_BLEND \
+    "vec4 blended;                                          \n" PLACEBO_BLEND_SWITCH \
+    "color = unpremultiply(mix(dst, blended, cover * opacity));\n"
+
+static const char *k_body = BODY_BOTTOM
+    "if (sampling == 0) {                                   \n"
+    "    cover = all(greaterThanEqual(pt, vec2(0.0))) && all(lessThan(pt, size)) ? 1.0 : 0.0;\n"
+    "    src = texel(ivec2(floor(pt)));                     \n"
+    "} else {                                               \n"
+    "    vec2 lo = clamp(pt / slope + 0.5, 0.0, 1.0);       \n"
+    "    vec2 hi = clamp((size - pt) / slope + 0.5, 0.0, 1.0);\n"
+    "    cover = lo.x * lo.y * hi.x * hi.y;                 \n"
+    "    src = sampling == 2 ? bicubic(pt) : bilinear(pt);  \n"
+    "}                                                      \n" BODY_BLEND;
+
+static const char *k_blur_body = BODY_BOTTOM
+    "src = vec4(0.0);                                       \n"
+    "for (int i = 0; i < count; i++) {                      \n"
+    "    vec2 pt = vec2(dot(to_x[i], vec3(pos, 1.0)), dot(to_y[i], vec3(pos, 1.0)));\n"
+    "    if (sampling == 0) {                               \n"
+    "        if (all(greaterThanEqual(pt, vec2(0.0))) && all(lessThan(pt, size)))\n"
+    "            src += texel(ivec2(floor(pt)));            \n"
+    "        continue;                                      \n"
+    "    }                                                  \n"
+    "    vec2 slope = max(vec2(length(to_x[i].xy), length(to_y[i].xy)), vec2(1e-6));\n"
+    "    vec2 lo = clamp(pt / slope + 0.5, 0.0, 1.0);       \n"
+    "    vec2 hi = clamp((size - pt) / slope + 0.5, 0.0, 1.0);\n"
+    "    float part = lo.x * lo.y * hi.x * hi.y;            \n"
+    "    if (part > 0.0)                                    \n"
+    "        src += part * bilinear(pt);                    \n"
+    "}                                                      \n"
+    "src /= float(count);                                   \n"
+    "cover = all(greaterThan(pos, box.xy)) && all(lessThan(pos, box.zw)) ? 1.0 : 0.0;\n" BODY_BLEND;
+
+/* The arithmetic is that of transition luma, so that the preview matches a render. */
+static const char *k_mix_body
+    = "ivec2 p = ivec2(floor(pos));                           \n"
+      "vec4 a = texelFetch(from_tex, p, 0);                   \n"
+      "vec4 b = texelFetch(to_tex, p, 0);                     \n"
+      "#ifdef HAS_MAP                                         \n"
+      "ivec2 map_size = textureSize(map_tex, 0);              \n"
+      "ivec2 advance = (map_size << 16) / textureSize(from_tex, 0);\n"
+      "int fields = interlaced != 0 ? 2 : 1;                  \n"
+      "int field = p.y % fields;                              \n"
+      "ivec2 m = ivec2((p.x * advance.x) >> 16,               \n"
+      "                (((field << 16) + (p.y / fields) * advance.y) >> 16) * fields);\n"
+      "vec2 bytes = round(texelFetch(map_tex, min(m, map_size - 1), 0).rg * 255.0);\n"
+      "int start = int(bytes.r) * 256 + int(bytes.g);         \n"
+      "int now = field == 0 ? position0 : position1;          \n"
+      "float value = 0.0;                                     \n"
+      "if (now >= start + softness) {                         \n"
+      "    value = 1.0;                                       \n"
+      "} else if (now >= start) {                             \n"
+      "    value = float(now - start) / float(softness);      \n"
+      "    value = value * value * (3.0 - 2.0 * value);       \n"
       "}                                                      \n"
-      "vec4 blended;                                          \n" PLACEBO_BLEND_SWITCH
-      "color = unpremultiply(mix(dst, blended, cover * opacity));\n";
+      "#else                                                  \n"
+      "float value = float(position0) / 65536.0;              \n"
+      "#endif                                                 \n"
+      "float part = value * b.a;                              \n"
+      "float alpha;                                           \n"
+      "if (alpha_over != 0) {                                 \n"
+      "    alpha = part + (1.0 - value) * a.a;                \n"
+      "    if (alpha > 0.0)                                   \n"
+      "        part /= alpha;                                 \n"
+      "} else {                                               \n"
+      "#ifdef HAS_MAP                                         \n"
+      "    alpha = min((inverted != 0 ? b.a : a.a) + part, 1.0);\n"
+      "#else                                                  \n"
+      "    alpha = float(int(round(a.a * 255.0)) | min(int(part * 256.0), 255)) / 255.0;\n"
+      "#endif                                                 \n"
+      "}                                                      \n"
+      "color = vec4(mix(a.rgb, b.rgb, part), alpha);          \n";
+
+/* Draw a shader over the whole target. It gets the pixel position in pos. */
+static int run_shader(pl_gpu gpu,
+                      pl_tex target,
+                      const char *header,
+                      const char *body,
+                      const char *description,
+                      const struct pl_shader_desc *descs,
+                      int desc_count,
+                      const struct pl_shader_var *vars,
+                      int var_count)
+{
+    pl_dispatch dispatch = placebo_dispatch_get();
+    pl_fmt vec2_fmt = pl_find_vertex_fmt(gpu, PL_FMT_FLOAT, 2);
+    const float w = target->params.w;
+    const float h = target->params.h;
+    const float corners[4][2] = {{0, 0}, {w, 0}, {0, h}, {w, h}};
+
+    if (!dispatch || !vec2_fmt)
+        return 1;
+    struct pl_shader_va attrib = {
+        .attr = {.name = "pos", .fmt = vec2_fmt},
+        .data = {corners[0], corners[1], corners[2], corners[3]},
+    };
+    struct pl_custom_shader custom = {
+        .header = header,
+        .body = body,
+        .description = description,
+        .input = PL_SHADER_SIG_NONE,
+        .output = PL_SHADER_SIG_COLOR,
+        .descriptors = descs,
+        .num_descriptors = desc_count,
+        .variables = vars,
+        .num_variables = var_count,
+        .vertex_attribs = &attrib,
+        .num_vertex_attribs = 1,
+    };
+    pl_shader shader = pl_dispatch_begin(dispatch);
+
+    if (!pl_shader_custom(shader, &custom)) {
+        pl_dispatch_abort(dispatch, &shader);
+        return 1;
+    }
+    return pl_dispatch_finish(dispatch, pl_dispatch_params(.shader = &shader, .target = target))
+               ? 0
+               : 1;
+}
 
 static int draw(pl_gpu gpu,
                 pl_tex bottom,
@@ -323,6 +433,12 @@ static int compose_adopt(mlt_frame dst,
     return publish(dst, tex, requested, trc, image, format);
 }
 
+/* Whether a blend mode never lowers the coverage of what is below */
+static int keeps_coverage(int mode)
+{
+    return mode <= 1 || mode == 4 || mode == 9 || mode >= 12;
+}
+
 static int compose_composite(mlt_frame frame,
                              const uint8_t *bottom,
                              mlt_image_format bottom_format,
@@ -374,11 +490,9 @@ static int compose_composite(mlt_frame frame,
                      opacity,
                      mode,
                      smooth ? SAMPLE_BILINEAR : SAMPLE_NEAREST);
-        /* These modes never lower the coverage of what is below. */
-        int keeps = mode <= 1 || mode == 4 || mode == 9 || mode >= 12;
         int below = bottom ? image_is_opaque(bottom, bottom_format)
                            : background && background[3] >= 1.f;
-        placebo_tex_set_opaque(target, keeps && below);
+        placebo_tex_set_opaque(target, keeps_coverage(mode) && below);
     }
     if (bottom_owned)
         placebo_tex_recycle(gpu, &bottom_tex);
@@ -389,6 +503,169 @@ static int compose_composite(mlt_frame frame,
     placebo_render_unlock();
     if (error) {
         mlt_log_error(NULL, "[placebo] Failed to draw %dx%d on the GPU\n", width, height);
+        return 1;
+    }
+    return publish(frame, target, requested, trc, image, format);
+}
+
+static int compose_composite_blur(mlt_frame frame,
+                                  const float background[4],
+                                  const uint8_t *top,
+                                  mlt_image_format top_format,
+                                  int width,
+                                  int height,
+                                  const double (*to_top)[6],
+                                  int count,
+                                  const int box[4],
+                                  double opacity,
+                                  int mode,
+                                  int smooth,
+                                  mlt_image_format requested,
+                                  uint8_t **image,
+                                  mlt_image_format *format)
+{
+    pl_gpu gpu = placebo_gpu_get();
+    struct pl_color_space color;
+    pl_fmt fmt = NULL;
+    pl_tex top_tex;
+    pl_tex target = NULL;
+    int top_owned = 0;
+    int error = 1;
+    int i;
+    float to_x[PLACEBO_COMPOSE_MAX_BLUR][3] = {{0}};
+    float to_y[PLACEBO_COMPOSE_MAX_BLUR][3] = {{0}};
+    const float bounds[4] = {box[0], box[1], box[2], box[3]};
+    const float opacity_value = opacity;
+    const int sampling = smooth ? SAMPLE_BILINEAR : SAMPLE_NEAREST;
+
+    if (!gpu || !top || width < 1 || height < 1 || count < 1 || count > PLACEBO_COMPOSE_MAX_BLUR)
+        return 1;
+    if (mode < 0 || mode > 23)
+        mode = 0;
+    for (i = 0; i < count; i++) {
+        to_x[i][0] = to_top[i][0];
+        to_x[i][1] = to_top[i][2];
+        to_x[i][2] = to_top[i][4];
+        to_y[i][0] = to_top[i][1];
+        to_y[i][1] = to_top[i][3];
+        to_y[i][2] = to_top[i][5];
+    }
+    mlt_color_trc trc = placebo_frame_color_trc(frame, top, top_format);
+    placebo_output_format(gpu, frame, requested, &color, &fmt);
+    placebo_render_lock();
+    top_tex = resolve(gpu, top, top_format, 0, 0, &top_owned);
+    if (fmt && top_tex)
+        target = placebo_acquire_output(gpu, width, height, fmt, requested, PLACEBO_TEX_BLIT_DST);
+    if (target) {
+        struct pl_var x_var = pl_var_vec3("to_x");
+        struct pl_var y_var = pl_var_vec3("to_y");
+        x_var.dim_a = y_var.dim_a = PLACEBO_COMPOSE_MAX_BLUR;
+        struct pl_shader_desc desc = {
+            .desc = {.name = "top_tex", .type = PL_DESC_SAMPLED_TEX},
+            .binding = {.object = top_tex},
+        };
+        struct pl_shader_var vars[] = {
+            {.var = x_var, .data = to_x, .dynamic = true},
+            {.var = y_var, .data = to_y, .dynamic = true},
+            {.var = pl_var_vec4("box"), .data = bounds, .dynamic = true},
+            {.var = pl_var_vec4("background"), .data = background, .dynamic = true},
+            {.var = pl_var_int("count"), .data = &count, .dynamic = true},
+            {.var = pl_var_int("mode"), .data = &mode, .dynamic = true},
+            {.var = pl_var_int("sampling"), .data = &sampling, .dynamic = true},
+            {.var = pl_var_float("opacity"), .data = &opacity_value, .dynamic = true},
+        };
+        error = run_shader(gpu,
+                           target,
+                           k_header,
+                           k_blur_body,
+                           "placebo.compose blur",
+                           &desc,
+                           1,
+                           vars,
+                           sizeof(vars) / sizeof(vars[0]));
+        placebo_tex_set_opaque(target, keeps_coverage(mode) && background[3] >= 1.f);
+    }
+    if (top_owned)
+        placebo_tex_recycle(gpu, &top_tex);
+    if (error && target)
+        placebo_tex_recycle(gpu, &target);
+    placebo_render_unlock();
+    if (error) {
+        mlt_log_error(NULL, "[placebo] Failed to draw a blur on the GPU\n");
+        return 1;
+    }
+    return publish(frame, target, requested, trc, image, format);
+}
+
+static int compose_mix(mlt_frame frame,
+                       const uint8_t *from,
+                       mlt_image_format from_format,
+                       const uint8_t *to,
+                       mlt_image_format to_format,
+                       int width,
+                       int height,
+                       const placebo_compose_mix *params,
+                       mlt_image_format requested,
+                       uint8_t **image,
+                       mlt_image_format *format)
+{
+    pl_gpu gpu = placebo_gpu_get();
+    struct pl_color_space color;
+    pl_fmt fmt = NULL;
+    pl_tex from_tex;
+    pl_tex to_tex;
+    pl_tex target = NULL;
+    int from_owned = 0;
+    int to_owned = 0;
+    int error = 1;
+
+    if (!gpu || !from || !to || width < 1 || height < 1)
+        return 1;
+    mlt_color_trc trc = placebo_frame_color_trc(frame, from, from_format);
+    placebo_output_format(gpu, frame, requested, &color, &fmt);
+    placebo_render_lock();
+    from_tex = resolve(gpu, from, from_format, width, height, &from_owned);
+    to_tex = resolve(gpu, to, to_format, width, height, &to_owned);
+    /* One texture may not be bound twice. */
+    if (fmt && from_tex && to_tex && from_tex != to_tex)
+        target = placebo_acquire_output(gpu, width, height, fmt, requested, PLACEBO_TEX_BLIT_DST);
+    if (target) {
+        struct pl_shader_desc descs[3] = {
+            {.desc = {.name = "from_tex", .type = PL_DESC_SAMPLED_TEX},
+             .binding = {.object = from_tex}},
+            {.desc = {.name = "to_tex", .type = PL_DESC_SAMPLED_TEX}, .binding = {.object = to_tex}},
+            {.desc = {.name = "map_tex", .type = PL_DESC_SAMPLED_TEX},
+             .binding = {.object = params->map}},
+        };
+        struct pl_shader_var vars[] = {
+            {.var = pl_var_int("position0"), .data = &params->position[0], .dynamic = true},
+            {.var = pl_var_int("position1"), .data = &params->position[1], .dynamic = true},
+            {.var = pl_var_int("softness"), .data = &params->softness, .dynamic = true},
+            {.var = pl_var_int("interlaced"), .data = &params->interlaced, .dynamic = true},
+            {.var = pl_var_int("alpha_over"), .data = &params->alpha_over, .dynamic = true},
+            {.var = pl_var_int("inverted"), .data = &params->inverted, .dynamic = true},
+        };
+        error = run_shader(gpu,
+                           target,
+                           params->map ? "#define HAS_MAP 1\n" : "",
+                           k_mix_body,
+                           "placebo.compose mix",
+                           descs,
+                           params->map ? 3 : 2,
+                           vars,
+                           sizeof(vars) / sizeof(vars[0]));
+        placebo_tex_set_opaque(target,
+                               image_is_opaque(from, from_format) && image_is_opaque(to, to_format));
+    }
+    if (from_owned)
+        placebo_tex_recycle(gpu, &from_tex);
+    if (to_owned)
+        placebo_tex_recycle(gpu, &to_tex);
+    if (error && target)
+        placebo_tex_recycle(gpu, &target);
+    placebo_render_unlock();
+    if (error) {
+        mlt_log_error(NULL, "[placebo] Failed to mix two images on the GPU\n");
         return 1;
     }
     return publish(frame, target, requested, trc, image, format);
@@ -545,21 +822,9 @@ static int run_effect(pl_gpu gpu,
                       int seed,
                       int pass)
 {
-    pl_dispatch dispatch = placebo_dispatch_get();
-    pl_fmt vec2_fmt = pl_find_vertex_fmt(gpu, PL_FMT_FLOAT, 2);
-    const float w = target->params.w;
-    const float h = target->params.h;
-    const float corners[4][2] = {{0, 0}, {w, 0}, {0, h}, {w, h}};
-
-    if (!dispatch || !vec2_fmt)
-        return 1;
     struct pl_shader_desc desc = {
         .desc = {.name = "source_tex", .type = PL_DESC_SAMPLED_TEX},
         .binding = {.object = source},
-    };
-    struct pl_shader_va attrib = {
-        .attr = {.name = "pos", .fmt = vec2_fmt},
-        .data = {corners[0], corners[1], corners[2], corners[3]},
     };
     struct pl_shader_var vars[] = {
         {.var = pl_var_vec4("params0"), .data = params, .dynamic = true},
@@ -569,28 +834,15 @@ static int run_effect(pl_gpu gpu,
         {.var = pl_var_int("seed_bits"), .data = &seed, .dynamic = true},
         {.var = pl_var_int("pass"), .data = &pass, .dynamic = true},
     };
-    struct pl_custom_shader custom = {
-        .header = header,
-        .body = "color = effect(ivec2(floor(pos)));\n",
-        .description = "placebo.effect",
-        .input = PL_SHADER_SIG_NONE,
-        .output = PL_SHADER_SIG_COLOR,
-        .descriptors = &desc,
-        .num_descriptors = 1,
-        .variables = vars,
-        .num_variables = sizeof(vars) / sizeof(vars[0]),
-        .vertex_attribs = &attrib,
-        .num_vertex_attribs = 1,
-    };
-    pl_shader shader = pl_dispatch_begin(dispatch);
-
-    if (!pl_shader_custom(shader, &custom)) {
-        pl_dispatch_abort(dispatch, &shader);
-        return 1;
-    }
-    return pl_dispatch_finish(dispatch, pl_dispatch_params(.shader = &shader, .target = target))
-               ? 0
-               : 1;
+    return run_shader(gpu,
+                      target,
+                      header,
+                      "color = effect(ivec2(floor(pos)));\n",
+                      "placebo.effect",
+                      &desc,
+                      1,
+                      vars,
+                      sizeof(vars) / sizeof(vars[0]));
 }
 
 static int compose_shader(mlt_frame frame,
@@ -667,5 +919,7 @@ const placebo_compose placebo_compose_table = {
     .texture_publish = compose_texture_publish,
     .color = compose_color,
     .shader = compose_shader,
+    .composite_blur = compose_composite_blur,
+    .mix = compose_mix,
     .release = placebo_frame_release_image,
 };

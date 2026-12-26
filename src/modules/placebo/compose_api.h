@@ -33,6 +33,26 @@
 
 #define PLACEBO_COMPOSE_PROPERTY "placebo.compose"
 
+/* The most pictures that composite_blur averages */
+#define PLACEBO_COMPOSE_MAX_BLUR 64
+
+typedef struct
+{
+    /* From texture_new, or NULL for a dissolve. Says when each pixel changes: red
+       is the high byte and green the low byte of a 16-bit value. It is not
+       filtered. */
+    void *map;
+    /* How far the change is, 0 to 65536. With a map this goes up to 65536 plus
+       softness, and there is one for the even and one for the odd rows. */
+    int position[2];
+    int softness;
+    int interlaced;
+    /* Weigh the colors by their alpha too, instead of only covering "from" */
+    int alpha_over;
+    /* The alpha that is covered is that of "to" */
+    int inverted;
+} placebo_compose_mix;
+
 typedef struct placebo_compose_s
 {
     /* Non-zero when the caller of get_image on this frame wants a GPU image in
@@ -127,6 +147,41 @@ typedef struct placebo_compose_s
                   mlt_image_format requested,
                   uint8_t **image,
                   mlt_image_format *format);
+
+    /* As composite over a plain background, but top is the average of count
+       pictures, each with its own to_top. The average counts as covering the
+       pixels from box[0], box[1] up to but not including box[2], box[3]. */
+    int (*composite_blur)(mlt_frame frame,
+                          const float background[4],
+                          const uint8_t *top,
+                          mlt_image_format top_format,
+                          int width,
+                          int height,
+                          const double (*to_top)[6],
+                          int count,
+                          const int box[4],
+                          double opacity,
+                          int mode,
+                          int smooth,
+                          mlt_image_format requested,
+                          uint8_t **image,
+                          mlt_image_format *format);
+
+    /* Go from one image to another of the same size, as transition luma does.
+       The result becomes the image of the frame. Returns 0 on success; on failure
+       the images are untouched. */
+    int (*mix)(mlt_frame frame,
+               const uint8_t *from,
+               mlt_image_format from_format,
+               const uint8_t *to,
+               mlt_image_format to_format,
+               int width,
+               int height,
+               const placebo_compose_mix *params,
+               mlt_image_format requested,
+               uint8_t **image,
+               mlt_image_format *format);
+
     /* Give the GPU image of a frame back early, when nothing will read it any
        more. Otherwise it is kept until the output frame has been shown. */
     void (*release)(mlt_frame frame);

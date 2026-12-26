@@ -23,6 +23,7 @@
 #include <framework/mlt.h>
 #include <framework/mlt_luma_map.h>
 
+#include "../placebo/compose_api.h"
 #include "transition_composite.h"
 #include <ctype.h>
 #include <limits.h>
@@ -895,6 +896,93 @@ void yuv422_to_luma16(uint8_t *image, uint16_t **map, int width, int height, int
     }
 }
 
+/* The luma map as a texture for placebo_compose_mix. Kept on the transition until
+   the map changes. Needs the service lock. */
+static void *get_gpu_map(const placebo_compose *gpu, mlt_properties properties)
+{
+    void *map = mlt_properties_get_data(properties, "_gpu_map", NULL);
+    const uint16_t *bitmap = mlt_properties_get_data(properties, "bitmap", NULL);
+    const int width = mlt_properties_get_int(properties, "width");
+    const int height = mlt_properties_get_int(properties, "height");
+    if (map || !bitmap || width < 1 || height < 1)
+        return map;
+
+    uint8_t *rgba = mlt_pool_alloc(width * height * 4);
+    if (!rgba)
+        return NULL;
+    for (int i = 0; i < width * height; i++) {
+        rgba[4 * i] = bitmap[i] >> 8;
+        rgba[4 * i + 1] = bitmap[i] & 0xff;
+        rgba[4 * i + 2] = 0;
+        rgba[4 * i + 3] = 255;
+    }
+    map = gpu->texture_new(rgba, width, height);
+    mlt_pool_release(rgba);
+    if (map)
+        mlt_properties_set_data(properties, "_gpu_map", map, 0, gpu->texture_free, NULL);
+    return map;
+}
+
+/* Do the transition on the GPU. Returns 0 on success; otherwise both frames still
+   have an image, which the CPU code gets in the format it wants. */
+static int mix_on_gpu(const placebo_compose *gpu,
+                      mlt_transition transition,
+                      mlt_frame a_frame,
+                      mlt_frame b_frame,
+                      int has_map,
+                      placebo_compose_mix *mix,
+                      uint8_t **image,
+                      mlt_image_format *format,
+                      int *width,
+                      int *height)
+{
+    const mlt_image_format requested = *format;
+    mlt_image_format a_format = requested;
+    mlt_image_format b_format = requested;
+    uint8_t *a_image = NULL;
+    uint8_t *b_image = NULL;
+    int a_width = *width, a_height = *height;
+    int b_width = *width, b_height = *height;
+    int error;
+
+    if (mlt_properties_get(&a_frame->parent, "distort"))
+        mlt_properties_set(&b_frame->parent,
+                           "distort",
+                           mlt_properties_get(&a_frame->parent, "distort"));
+
+    error = gpu->get_image(a_frame, &a_image, &a_format, &a_width, &a_height);
+    error = gpu->get_image(b_frame, &b_image, &b_format, &b_width, &b_height) || error;
+    if (error || a_width != b_width || a_height != b_height)
+        return 1;
+
+    /* Another frame may replace the map, so keep it until the drawing is recorded. */
+    mlt_service_lock(MLT_TRANSITION_SERVICE(transition));
+    if (has_map) {
+        mix->map = get_gpu_map(gpu, MLT_TRANSITION_PROPERTIES(transition));
+        error = !mix->map;
+    }
+    if (!error) {
+        error = gpu->mix(a_frame,
+                         mix->inverted ? b_image : a_image,
+                         mix->inverted ? b_format : a_format,
+                         mix->inverted ? a_image : b_image,
+                         mix->inverted ? a_format : b_format,
+                         a_width,
+                         a_height,
+                         mix,
+                         requested,
+                         image,
+                         format);
+    }
+    mlt_service_unlock(MLT_TRANSITION_SERVICE(transition));
+    if (error)
+        return 1;
+    *width = a_width;
+    *height = a_height;
+    gpu->release(b_frame);
+    return 0;
+}
+
 static int transition_get_image(mlt_frame a_frame,
                                 uint8_t **image,
                                 mlt_image_format *format,
@@ -981,6 +1069,7 @@ static int transition_get_image(mlt_frame a_frame,
             mlt_properties_set_int(properties, "width", luma_width);
             mlt_properties_set_int(properties, "height", luma_height);
             mlt_properties_set(properties, "_resource", orig_resource);
+            mlt_properties_clear(properties, "_gpu_map");
             mlt_properties_set_data(properties,
                                     "bitmap",
                                     luma_bitmap,
@@ -991,6 +1080,7 @@ static int transition_get_image(mlt_frame a_frame,
         } else if (!*resource) {
             luma_bitmap = NULL;
             mlt_properties_set(properties, "_resource", NULL);
+            mlt_properties_clear(properties, "_gpu_map");
             mlt_properties_set_data(properties, "bitmap", luma_bitmap, 0, mlt_pool_release, NULL);
             mlt_properties_clear(properties, "producer");
         } else {
@@ -1060,6 +1150,7 @@ static int transition_get_image(mlt_frame a_frame,
                     }
 
                     // Set the transition properties
+                    mlt_properties_clear(properties, "_gpu_map");
                     mlt_properties_set_int(properties, "width", luma_width);
                     mlt_properties_set_int(properties, "height", luma_height);
                     mlt_properties_set_data(properties,
@@ -1120,10 +1211,32 @@ static int transition_get_image(mlt_frame a_frame,
     }
 
     int fix_background_alpha = mlt_properties_get_int(properties, "fix_background_alpha");
+
+    // Set when the caller wants the picture to stay on the GPU. A video as the map and
+    // opaque padding are only done below.
+    const placebo_compose *gpu = !producer && fix_background_alpha
+                                     ? placebo_compose_wanted(a_frame, *format)
+                                     : NULL;
     if (luma_width > 0 && luma_height > 0 && luma_bitmap != NULL) {
         reverse = invert ? !reverse : reverse;
         mix = reverse ? 1 - mix : mix;
         frame_delta *= reverse ? -1.0 : 1.0;
+        if (gpu) {
+            // The same positions as field_pos in luma_slice_context
+            const float even = !progressive && !top_field_first ? 0.5f * frame_delta : 0.f;
+            const float odd = !progressive && top_field_first ? 0.5f * frame_delta : 0.f;
+            placebo_compose_mix params = {
+                .position = {65536 * ((mix + even) * (1.f + luma_softness)),
+                             65536 * ((mix + odd) * (1.f + luma_softness))},
+                .softness = luma_softness * 65536,
+                .interlaced = !progressive,
+                .alpha_over = alpha_over,
+                .inverted = invert,
+            };
+            if (!mix_on_gpu(
+                    gpu, transition, a_frame, b_frame, 1, &params, image, format, width, height))
+                return 0;
+        }
         // Composite the frames using a luma map
         if (*format == mlt_image_rgba) {
             ret = luma_composite_rgba32(!invert ? a_frame : b_frame,
@@ -1190,6 +1303,12 @@ static int transition_get_image(mlt_frame a_frame,
 
         mix = (reverse || invert) ? 1 - mix : mix;
         invert = 0;
+        if (gpu) {
+            placebo_compose_mix params = {.position = {mix * 65536}, .alpha_over = alpha_over};
+            if (!mix_on_gpu(
+                    gpu, transition, a_frame, b_frame, 0, &params, image, format, width, height))
+                return 0;
+        }
         // Dissolve the frames using the time offset for mix value
         if (alpha_over && *format == mlt_image_rgba) {
             ret = dissolve_rgba32(a_frame, b_frame, mix, *width, *height, threads);

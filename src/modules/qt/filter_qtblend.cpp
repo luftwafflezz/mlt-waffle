@@ -248,6 +248,47 @@ static int blur_slice_proc(int id, int index, int jobs, void *cookie)
     return 0;
 }
 
+/** Region of the canvas that the source sweeps across all samples, with a
+ * small margin for the interpolation footprint at the edges.
+*/
+static QRect swept_box(const TransformContext &ctx,
+                       mlt_position position,
+                       const Geometry &current,
+                       const Geometry &delta,
+                       double shutter,
+                       int samples,
+                       int canvas_width,
+                       int canvas_height)
+{
+    QRectF sourceRect(0, 0, ctx.b_width, ctx.b_height);
+    QRectF swept;
+    for (int i = 0; i < samples; i++) {
+        Geometry geometry = sample_geometry(current, delta, shutter, samples, i);
+        QRectF mapped = build_transform(ctx, position, geometry).mapRect(sourceRect);
+        swept = i == 0 ? mapped : swept.united(mapped);
+    }
+    swept.adjust(-2, -2, 2, 2);
+    return swept.intersected(QRectF(0, 0, canvas_width, canvas_height)).toAlignedRect();
+}
+
+/** The transform from destination to source, as placebo_compose wants it.
+ * Returns false if there is none.
+*/
+static bool invert_transform(const QTransform &transform, double to_top[6])
+{
+    if (!transform.isInvertible()) {
+        return false;
+    }
+    const QTransform inverse = transform.inverted();
+    to_top[0] = inverse.m11();
+    to_top[1] = inverse.m12();
+    to_top[2] = inverse.m21();
+    to_top[3] = inverse.m22();
+    to_top[4] = inverse.dx();
+    to_top[5] = inverse.dy();
+    return true;
+}
+
 /** Sum every motion blur sample into one premultiplied image. Returns a null
  * image, and leaves \p box empty, when the blur falls outside the canvas.
 */
@@ -263,17 +304,7 @@ static QImage accumulate_blur(const TransformContext &ctx,
                               bool hq,
                               QRect *box)
 {
-    // Region the source sweeps across all samples, with a small margin for the
-    // interpolation footprint at the edges.
-    QRectF sourceRect(0, 0, ctx.b_width, ctx.b_height);
-    QRectF swept;
-    for (int i = 0; i < samples; i++) {
-        Geometry geometry = sample_geometry(current, delta, shutter, samples, i);
-        QRectF mapped = build_transform(ctx, position, geometry).mapRect(sourceRect);
-        swept = i == 0 ? mapped : swept.united(mapped);
-    }
-    swept.adjust(-2, -2, 2, 2);
-    *box = swept.intersected(QRectF(0, 0, canvas_width, canvas_height)).toAlignedRect();
+    *box = swept_box(ctx, position, current, delta, shutter, samples, canvas_width, canvas_height);
     if (box->isEmpty()) {
         return QImage();
     }
@@ -553,9 +584,11 @@ static int filter_get_image(mlt_frame frame,
     char *interps = mlt_properties_get(frame_properties, "consumer.rescale");
     bool hqPainting = interps && strcmp(interps, "nearest") && strcmp(interps, "neighbor");
 
-    // Set when the caller wants the picture to stay on the GPU. Motion blur is drawn here.
+    // Set when the caller wants the picture to stay on the GPU
     const mlt_image_format requested = *format;
-    const placebo_compose *gpu = blur ? NULL : placebo_compose_wanted(frame, requested);
+    const placebo_compose *gpu = blur && samples > PLACEBO_COMPOSE_MAX_BLUR
+                                     ? NULL
+                                     : placebo_compose_wanted(frame, requested);
     if (gpu) {
         uint8_t *src_image = NULL;
         mlt_image_format src_format = requested;
@@ -570,19 +603,47 @@ static int filter_get_image(mlt_frame frame,
             return 0;
         }
         TransformContext ctx = {properties, length, b_width, b_height, b_dar, consumer_ar, distort};
-        const QTransform transform = build_transform(ctx, position, current);
-        if (!error && transform.isInvertible()) {
-            const QTransform inverse = transform.inverted();
-            const double to_top[6] = {inverse.m11(),
-                                      inverse.m12(),
-                                      inverse.m21(),
-                                      inverse.m22(),
-                                      inverse.dx(),
-                                      inverse.dy()};
-            const float color[4] = {(float) background.redF(),
-                                    (float) background.greenF(),
-                                    (float) background.blueF(),
-                                    (float) background.alphaF()};
+        const float color[4] = {(float) background.redF(),
+                                (float) background.greenF(),
+                                (float) background.blueF(),
+                                (float) background.alphaF()};
+        const int mode = mlt_properties_get_int(properties, "compositing");
+        double to_top[PLACEBO_COMPOSE_MAX_BLUR][6];
+        const int count = blur ? samples : 1;
+        for (int i = 0; !error && i < count; i++) {
+            error = !invert_transform(build_transform(ctx,
+                                                      position,
+                                                      blur ? sample_geometry(current,
+                                                                             delta,
+                                                                             shutter,
+                                                                             samples,
+                                                                             i)
+                                                           : current),
+                                      to_top[i]);
+        }
+        if (!error && blur) {
+            const QRect area
+                = swept_box(ctx, position, current, delta, shutter, samples, *width, *height);
+            const int box[4]
+                = {area.x(), area.y(), area.x() + area.width(), area.y() + area.height()};
+            if (!gpu->composite_blur(frame,
+                                     color,
+                                     src_image,
+                                     src_format,
+                                     *width,
+                                     *height,
+                                     to_top,
+                                     count,
+                                     box,
+                                     opacity,
+                                     mode,
+                                     hqPainting,
+                                     requested,
+                                     image,
+                                     format)) {
+                return 0;
+            }
+        } else if (!error) {
             if (!gpu->composite(frame,
                                 NULL,
                                 mlt_image_none,
@@ -591,9 +652,9 @@ static int filter_get_image(mlt_frame frame,
                                 src_format,
                                 *width,
                                 *height,
-                                to_top,
+                                to_top[0],
                                 opacity,
-                                mlt_properties_get_int(properties, "compositing"),
+                                mode,
                                 hqPainting,
                                 requested,
                                 image,
