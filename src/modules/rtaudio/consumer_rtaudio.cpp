@@ -855,7 +855,7 @@ public:
                 int64_t difference = scheduled - elapsed;
 
                 // Smooth playback a bit
-                if (real_time && (difference > 20000 && speed == 1.0)) {
+                if (real_time && (difference > 2000 && speed == 1.0)) {
                     tm.tv_sec = difference / 1000000;
                     tm.tv_nsec = (difference % 1000000) * 1000;
                     nanosleep(&tm, nullptr);
