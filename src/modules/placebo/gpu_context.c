@@ -69,6 +69,16 @@
 
 static pl_log s_log = NULL;
 
+/* A failed draw call is only reported here, not by its return value. */
+static void forward_log(void *priv, enum pl_log_level level, const char *message)
+{
+    (void) priv;
+    mlt_log(NULL,
+            level <= PL_LOG_ERR ? MLT_LOG_ERROR : MLT_LOG_WARNING,
+            "[libplacebo] %s\n",
+            message);
+}
+
 #ifdef PL_HAVE_D3D11
 static pl_d3d11 s_d3d11 = NULL;
 #endif
@@ -461,7 +471,8 @@ int placebo_vulkan_init_display(const char *const *extensions,
     }
 
     if (!s_log)
-        s_log = pl_log_create(PL_API_VER, pl_log_params(.log_level = PL_LOG_WARN, ));
+        s_log = pl_log_create(PL_API_VER,
+                              pl_log_params(.log_cb = forward_log, .log_level = PL_LOG_WARN, ));
     if (!s_log) {
         UNLOCK();
         return 1;
@@ -543,7 +554,8 @@ int placebo_vulkan_init_display(const char *const *extensions,
 static int init_gpu(void)
 {
     /* Create logger */
-    s_log = pl_log_create(PL_API_VER, pl_log_params(.log_level = PL_LOG_WARN, ));
+    s_log = pl_log_create(PL_API_VER,
+                          pl_log_params(.log_cb = forward_log, .log_level = PL_LOG_WARN, ));
     if (!s_log) {
         mlt_log_error(NULL, "[placebo] Failed to create pl_log\n");
         return 0;

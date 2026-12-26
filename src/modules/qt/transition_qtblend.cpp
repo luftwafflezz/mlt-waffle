@@ -18,6 +18,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "../placebo/compose_api.h"
 #include "common.h"
 #include <framework/mlt.h>
 #include <stdio.h>
@@ -44,6 +45,10 @@ static int get_image(mlt_frame a_frame,
     mlt_properties properties = MLT_FRAME_PROPERTIES(a_frame);
     mlt_transition transition = MLT_TRANSITION(mlt_frame_pop_service(a_frame));
     mlt_properties transition_properties = MLT_TRANSITION_PROPERTIES(transition);
+
+    // Set when the caller wants the picture to stay on the GPU
+    const mlt_image_format requested = *format;
+    const placebo_compose *gpu = placebo_compose_wanted(a_frame, requested);
 
     uint8_t *b_image = NULL;
     // hasAlpha indicates whether the source material has an alpha channel
@@ -238,7 +243,30 @@ static int get_image(mlt_frame a_frame,
 
     // Check if we have transparency
     bool imageFetched = false;
-    if (!forceAlpha) {
+    if (gpu) {
+        *format = requested;
+        error = gpu->get_image(b_frame, &b_image, format, &b_width, &b_height);
+        imageFetched = b_image != NULL;
+        if (error) {
+            // Not on the GPU, draw it here
+            gpu = NULL;
+        } else if (!forceAlpha && gpu->is_opaque(b_image, *format)) {
+            mlt_properties_pass_list(properties,
+                                     b_properties,
+                                     "progressive,distort,colorspace,full_range,force_full_luma,"
+                                     "top_field_first,color_trc");
+            *image = b_image;
+            if (b_width == request_width && b_height == request_height
+                && !gpu->adopt(a_frame, b_frame, requested, image, format)) {
+                *width = b_width;
+                *height = b_height;
+                return 0;
+            }
+        }
+        if (!gpu && !forceAlpha) {
+            hasAlpha = true;
+        }
+    } else if (!forceAlpha) {
         if (!hasAlpha || format_is_rgba(*format)) {
             // fetch image in native format
             error = mlt_frame_get_image(b_frame, &b_image, format, &b_width, &b_height, 0);
@@ -280,9 +308,10 @@ static int get_image(mlt_frame a_frame,
         error = mlt_frame_get_image(b_frame, &b_image, format, &b_width, &b_height, 0);
     }
 
-    if (mlt_frame_has_convert_image(b_frame) && !format_is_rgba(*format)) {
+    if (!gpu && mlt_frame_has_convert_image(b_frame) && !format_is_rgba(*format)) {
         mlt_frame_convert_image(b_frame, &b_image, format, mlt_image_rgba);
     }
+    const mlt_image_format b_format = *format;
     if (*format != mlt_image_rgba64)
         *format = mlt_image_rgba;
 
@@ -290,10 +319,6 @@ static int get_image(mlt_frame a_frame,
     // so people can use that to upscale pixel art and keep the hard edges.
     char *interps = mlt_properties_get(properties, "consumer.rescale");
     bool hqPainting = interps && strcmp(interps, "nearest") && strcmp(interps, "neighbor");
-
-    // convert top mlt image to qimage
-    QImage topImg;
-    convert_mlt_to_qimage(b_image, &topImg, b_width, b_height, *format);
 
     if (distort) {
         if (b_width != 0 && b_height != 0) {
@@ -320,10 +345,57 @@ static int get_image(mlt_frame a_frame,
     }
 
     // Get bottom frame
-    error = mlt_frame_get_image(a_frame, image, format, width, height, 1);
-    if (error) {
-        return error;
+    if (gpu) {
+        mlt_image_format a_format = requested;
+        error = gpu->get_image(a_frame, image, &a_format, width, height);
+        if (!error && transform.isInvertible()) {
+            const QTransform inverse = transform.inverted();
+            const double to_top[6] = {inverse.m11(),
+                                      inverse.m12(),
+                                      inverse.m21(),
+                                      inverse.m22(),
+                                      inverse.dx(),
+                                      inverse.dy()};
+            error = gpu->composite(a_frame,
+                                   *image,
+                                   a_format,
+                                   NULL,
+                                   b_image,
+                                   b_format,
+                                   request_width,
+                                   request_height,
+                                   to_top,
+                                   opacity,
+                                   mode,
+                                   hqPainting,
+                                   requested,
+                                   image,
+                                   &a_format);
+            if (!error) {
+                *format = a_format;
+                *width = request_width;
+                *height = request_height;
+                // Give the texture on the B frame back early.
+                mlt_frame_set_image(b_frame, NULL, 0, NULL);
+                return 0;
+            }
+        }
+        // Draw it here instead
+        mlt_image_format top_format = b_format;
+        if (!*image || mlt_frame_convert_image(a_frame, image, &a_format, *format)
+            || mlt_frame_convert_image(b_frame, &b_image, &top_format, *format)) {
+            return 1;
+        }
+    } else {
+        error = mlt_frame_get_image(a_frame, image, format, width, height, 1);
+        if (error) {
+            return error;
+        }
     }
+
+    // convert top mlt image to qimage
+    QImage topImg;
+    convert_mlt_to_qimage(b_image, &topImg, b_width, b_height, *format);
 
     // Ensure the bottom frame is the requested size.
     if (mlt_frame_has_convert_image(a_frame)

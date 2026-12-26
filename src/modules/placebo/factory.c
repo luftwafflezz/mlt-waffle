@@ -18,6 +18,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "compose_api.h"
 #include "convert.h"
 #include "gpu_context.h"
 #include "gpu_frame.h"
@@ -27,6 +28,8 @@
 #include <limits.h>
 #include <string.h>
 #include <sys/stat.h>
+
+extern const placebo_compose placebo_compose_table;
 
 extern mlt_filter filter_placebo_render_init(mlt_profile profile,
                                              mlt_service_type type,
@@ -204,6 +207,12 @@ MLTPLACEBO_EXPORT MLT_REPOSITORY
     mlt_properties_set_data(mlt_global_properties(),
                             "mlt.clone.private.placebo",
                             (void *) placebo_clone_image,
+                            0,
+                            NULL,
+                            NULL);
+    mlt_properties_set_data(mlt_global_properties(),
+                            PLACEBO_COMPOSE_PROPERTY,
+                            (void *) &placebo_compose_table,
                             0,
                             NULL,
                             NULL);

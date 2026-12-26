@@ -22,6 +22,7 @@
 #include "color_space.h"
 #include "gpu_context.h"
 #include "gpu_frame.h"
+#include "render_cache.h"
 #include "tex_pool.h"
 
 #include <framework/mlt_image.h>
@@ -417,6 +418,41 @@ static void destroy_placebo_vulkan(void *p)
     free(image);
 }
 
+/* The other user of an exported texture holds it, so nobody else may be reading
+   it. Give this frame its own copy of one that several frames share. */
+static pl_tex unshared(pl_gpu gpu, pl_tex tex)
+{
+    pl_tex copy = NULL;
+
+    placebo_render_lock();
+    if (!placebo_tex_is_shared(tex)) {
+        placebo_render_unlock();
+        return tex;
+    }
+    copy = placebo_tex_acquire_work(gpu,
+                                    tex->params.w,
+                                    tex->params.h,
+                                    tex->params.format,
+                                    PLACEBO_TEX_BLIT_DST);
+    if (copy) {
+        struct pl_frame src = placebo_rgba_frame(tex, NULL);
+        struct pl_frame dst = placebo_rgba_frame(copy, NULL);
+        if (tex->params.blit_src && copy->params.blit_dst) {
+            pl_tex_blit(gpu,
+                        pl_tex_blit_params(.src = tex,
+                                           .dst = copy,
+                                           .sample_mode = PL_TEX_SAMPLE_NEAREST, ));
+        } else if (placebo_render_fast(PLACEBO_SITE_CONVERT, &src, &dst)) {
+            placebo_tex_recycle(gpu, &copy);
+        }
+    }
+    if (copy)
+        placebo_tex_set_opaque(copy, placebo_tex_is_opaque(tex));
+    placebo_tex_recycle(gpu, &tex);
+    placebo_render_unlock();
+    return copy;
+}
+
 static int publish_vulkan(
     mlt_frame frame, pl_tex tex, uint8_t **image, mlt_image_format *format, mlt_color_trc color_trc)
 {
@@ -433,6 +469,12 @@ static int publish_vulkan(
     mlt_colorspace colorspace;
     static int logged;
 
+    if (gpu)
+        tex = unshared(gpu, tex);
+    if (!tex) {
+        *image = NULL;
+        return 1;
+    }
     vulkan = calloc(1, sizeof(*vulkan));
     if (!vulkan || !gpu) {
         free(vulkan);
@@ -473,7 +515,7 @@ static int publish_vulkan(
     vulkan->usage = (uint32_t) usage;
     vulkan->rgb = 1;
     vulkan->full_range = 1;
-    vulkan->alpha = 1;
+    vulkan->alpha = !placebo_tex_is_opaque(tex);
     vulkan->bit_depth = tex->params.format ? tex->params.format->component_depth[0] : 8;
     vulkan->colorspace = colorspace != mlt_colorspace_invalid ? (int) colorspace
                                                               : (int) mlt_colorspace_rgb;

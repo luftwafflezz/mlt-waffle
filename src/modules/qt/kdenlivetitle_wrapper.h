@@ -38,6 +38,13 @@ struct producer_ktitle_s
     int current_width;
     int current_height;
     int has_alpha;
+    int content;       /* counts the changes to what the title shows */
+    int drawn;         /* the content in rgba_image and current_image */
+    void *gpu_texture; /* the same picture, shared by the frames that show it */
+    int gpu_drawn;     /* the content in it */
+    int gpu_scroll;    /* it holds the whole path of a scrolling title */
+    int gpu_width;     /* size of one frame */
+    int gpu_height;
     pthread_mutex_t mutex;
 };
 
@@ -45,6 +52,19 @@ typedef struct producer_ktitle_s *producer_ktitle;
 
 extern void drawKdenliveTitle(
     producer_ktitle self, mlt_frame frame, mlt_image_format format, int, int, double, int);
+/* Same picture as a texture, for a caller that wants a GPU image. A title that
+   stands still is drawn once. One that scrolls is drawn once in full and moved
+   on the GPU. Returns non-zero when the caller has to use drawKdenliveTitle. */
+extern int publishKdenliveTitle(producer_ktitle self,
+                                mlt_frame frame,
+                                mlt_image_format requested,
+                                int width,
+                                int height,
+                                double position,
+                                int force_refresh,
+                                uint8_t **image,
+                                mlt_image_format *format);
+extern void releaseKdenliveTitle(producer_ktitle self);
 extern int initTitleProducer(mlt_producer producer);
 
 #ifdef __cplusplus

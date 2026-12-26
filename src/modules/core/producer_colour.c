@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "../placebo/compose_api.h"
 #include "framework/mlt_image.h"
 #include <framework/mlt_frame.h>
 #include <framework/mlt_log.h>
@@ -89,6 +90,27 @@ static int producer_get_image(mlt_frame frame,
 
     // Parse the colour
     mlt_color color = mlt_properties_get_color(producer_props, "resource");
+
+    // A GPU caller gets a texture that is filled once and shared.
+    const placebo_compose *gpu = placebo_compose_wanted(frame, requested_format);
+    if (gpu && now && strcmp(now, "checkerboard")) {
+        int w = *width > 0 ? *width : mlt_service_profile(MLT_PRODUCER_SERVICE(producer))->width;
+        int h = *height > 0 ? *height : mlt_service_profile(MLT_PRODUCER_SERVICE(producer))->height;
+        double aspect_ratio = mlt_properties_get_double(producer_props, "aspect_ratio");
+
+        mlt_service_unlock(MLT_PRODUCER_SERVICE(producer));
+        mlt_properties_set_double(properties, "aspect_ratio", aspect_ratio);
+        mlt_properties_set_int(properties, "meta.media.width", w);
+        mlt_properties_set_int(properties, "meta.media.height", h);
+        mlt_properties_set_int(properties, "colorspace", mlt_colorspace_rgb);
+        mlt_properties_set_int(properties, "color_primaries", mlt_color_pri_bt709);
+        if (!gpu->color(frame, color, w, h, requested_format, buffer, format)) {
+            *width = w;
+            *height = h;
+            return 0;
+        }
+        mlt_service_lock(MLT_PRODUCER_SERVICE(producer));
+    }
 
     if (mlt_properties_get(producer_props, "mlt_image_format"))
         *format = mlt_image_format_id(mlt_properties_get(producer_props, "mlt_image_format"));

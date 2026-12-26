@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "../placebo/compose_api.h"
 #include "common.h"
 #include <cctype>
 #include <cerrno>
@@ -549,6 +550,61 @@ static int filter_get_image(mlt_frame frame,
         }
     }
 
+    char *interps = mlt_properties_get(frame_properties, "consumer.rescale");
+    bool hqPainting = interps && strcmp(interps, "nearest") && strcmp(interps, "neighbor");
+
+    // Set when the caller wants the picture to stay on the GPU. Motion blur is drawn here.
+    const mlt_image_format requested = *format;
+    const placebo_compose *gpu = blur ? NULL : placebo_compose_wanted(frame, requested);
+    if (gpu) {
+        uint8_t *src_image = NULL;
+        mlt_image_format src_format = requested;
+        const QColor background = get_background_color(properties, position, length);
+        error = gpu->get_image(frame, &src_image, &src_format, &b_width, &b_height);
+        if (!error && !hasAlpha
+            && (background.alpha() == 0 || gpu->is_opaque(src_image, src_format))) {
+            *image = src_image;
+            *format = src_format;
+            *width = b_width;
+            *height = b_height;
+            return 0;
+        }
+        TransformContext ctx = {properties, length, b_width, b_height, b_dar, consumer_ar, distort};
+        const QTransform transform = build_transform(ctx, position, current);
+        if (!error && transform.isInvertible()) {
+            const QTransform inverse = transform.inverted();
+            const double to_top[6] = {inverse.m11(),
+                                      inverse.m12(),
+                                      inverse.m21(),
+                                      inverse.m22(),
+                                      inverse.dx(),
+                                      inverse.dy()};
+            const float color[4] = {(float) background.redF(),
+                                    (float) background.greenF(),
+                                    (float) background.blueF(),
+                                    (float) background.alphaF()};
+            if (!gpu->composite(frame,
+                                NULL,
+                                mlt_image_none,
+                                color,
+                                src_image,
+                                src_format,
+                                *width,
+                                *height,
+                                to_top,
+                                opacity,
+                                mlt_properties_get_int(properties, "compositing"),
+                                hqPainting,
+                                requested,
+                                image,
+                                format)) {
+                return 0;
+            }
+        }
+        // Draw it here instead. The frame converts the image it already has.
+        hasAlpha = true;
+    }
+
     if (!hasAlpha) {
         uint8_t *src_image = NULL;
         error = mlt_frame_get_image(frame, &src_image, format, &b_width, &b_height, 0);
@@ -575,9 +631,6 @@ static int filter_get_image(mlt_frame frame,
     struct mlt_image_s image_desc;
     mlt_image_set_values(&image_desc, NULL, *format, *width, *height);
     int image_size = mlt_image_calculate_size(&image_desc);
-
-    char *interps = mlt_properties_get(frame_properties, "consumer.rescale");
-    bool hqPainting = interps && strcmp(interps, "nearest") && strcmp(interps, "neighbor");
 
     TransformContext ctx = {properties, length, b_width, b_height, b_dar, consumer_ar, distort};
 

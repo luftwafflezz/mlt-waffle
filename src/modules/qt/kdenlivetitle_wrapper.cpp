@@ -27,6 +27,7 @@
 #include "typewriter.h"
 #include <cstring>
 
+#include "../placebo/compose_api.h"
 #include "common.h"
 
 #include <math.h>
@@ -226,6 +227,19 @@ public:
         }
     }
 
+    // Show the text a typewriter has reached. Returns whether it is another one.
+    bool typeText(const QString &text)
+    {
+        if (m_typed && text == m_typedText) {
+            return false;
+        }
+        m_typed = true;
+        m_typedText = text;
+        updateText(text);
+        updateShadows();
+        return true;
+    }
+
     virtual QRectF boundingRect() const { return m_boundingRect; }
 
     virtual void paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QWidget *w)
@@ -293,6 +307,8 @@ private:
     QFontMetrics m_metrics;
     double m_outline;
     QStringList m_params;
+    bool m_typed{false};
+    QString m_typedText;
 };
 
 QRectF stringToRect(const QString &s)
@@ -946,6 +962,109 @@ int initTitleProducer(mlt_producer producer)
     return true;
 }
 
+/** The scene of the title at this position, loaded when it is missing or stale.
+ * self->content changes whenever the scene shows something else than before.
+ * The caller holds self->mutex.
+*/
+static QGraphicsScene *prepareScene(producer_ktitle self,
+                                    mlt_frame frame,
+                                    double position,
+                                    int force_refresh)
+{
+    mlt_properties producer_props = MLT_PRODUCER_PROPERTIES(&self->parent);
+    mlt_properties properties = MLT_FRAME_PROPERTIES(frame);
+
+    // Rich text: an effect-stack typewriter supplies frame-local
+    // XML. The cached scene must also be replaced when an effect is removed.
+    const char *frameXml = mlt_properties_get(properties, "_kdenlivetitle_typewriter_xml");
+    const char *cachedXml = mlt_properties_get(producer_props, "_typewriter_cached_xml");
+    if ((frameXml && (!cachedXml || std::strcmp(frameXml, cachedXml) != 0))
+        || (!frameXml && cachedXml)) {
+        force_refresh = 1;
+        if (frameXml)
+            mlt_properties_set(producer_props, "_typewriter_cached_xml", frameXml);
+        else
+            mlt_properties_clear(producer_props, "_typewriter_cached_xml");
+    }
+
+    // restore QGraphicsScene
+    QGraphicsScene *scene = static_cast<QGraphicsScene *>(
+        mlt_properties_get_data(producer_props, "qscene", NULL));
+    if (force_refresh == 1 && scene) {
+        scene = NULL;
+        mlt_properties_set_data(producer_props, "qscene", NULL, 0, NULL, NULL);
+    }
+    if (scene == NULL) {
+        f_mutex.lock();
+        scene = new QGraphicsScene();
+        scene->setItemIndexMethod(QGraphicsScene::NoIndex);
+        scene->setSceneRect(0,
+                            0,
+                            mlt_properties_get_int(properties, "width"),
+                            mlt_properties_get_int(properties, "height"));
+        if (frameXml) {
+            loadFromXml(self, scene, frameXml, mlt_properties_get(producer_props, "templatetext"));
+        } else if (mlt_properties_get(producer_props, "resource")
+                   && mlt_properties_get(producer_props, "resource")[0] != '\0') {
+            // The title has a resource property, so we read all properties from the resource.
+            // Do not serialize the xmldata
+            loadFromXml(self,
+                        scene,
+                        mlt_properties_get(producer_props, "_xmldata"),
+                        mlt_properties_get(producer_props, "templatetext"));
+        } else {
+            // The title has no resource, all data should be serialized
+            loadFromXml(self,
+                        scene,
+                        mlt_properties_get(producer_props, "xmldata"),
+                        mlt_properties_get(producer_props, "templatetext"));
+        }
+        mlt_properties_set_data(producer_props,
+                                "qscene",
+                                scene,
+                                0,
+                                (mlt_destructor) qscene_delete,
+                                NULL);
+        f_mutex.unlock();
+        self->content++;
+    }
+
+    // Effects
+    bool changed = false;
+    const QList<QGraphicsItem *> items = scene->items();
+    for (QGraphicsItem *item : items) {
+        if (auto *rich = dynamic_cast<RichTextReveal::Item *>(item)) {
+            changed |= rich->setFrame(qint64(position));
+        }
+        auto *titem = dynamic_cast<PlainTextItem *>(item);
+        if (titem && !titem->data(0).isNull()) {
+            int itemId = titem->data(0).toInt();
+            std::shared_ptr<TypeWriter> ptr = scene->property(QString::number(itemId).toLatin1())
+                                                  .value<std::shared_ptr<TypeWriter>>();
+            changed |= titem->typeText(ptr->render(position).c_str());
+        }
+    }
+    if (changed) {
+        self->content++;
+    }
+    return scene;
+}
+
+/** The part of the scene that the title shows, and where it moves to. end is
+ * null when it stands still.
+*/
+static void titleRects(mlt_properties producer_props, QRectF *start, QRectF *end)
+{
+    *start = stringToRect(QString(mlt_properties_get(producer_props, "_startrect")));
+    *end = stringToRect(QString(mlt_properties_get(producer_props, "_endrect")));
+    if (start->isNull()) {
+        *start = QRectF(0,
+                        0,
+                        mlt_properties_get_int(producer_props, "meta.media.width"),
+                        mlt_properties_get_int(producer_props, "meta.media.height"));
+    }
+}
+
 void drawKdenliveTitle(producer_ktitle self,
                        mlt_frame frame,
                        mlt_image_format format,
@@ -964,24 +1083,13 @@ void drawKdenliveTitle(producer_ktitle self,
 
     pthread_mutex_lock(&self->mutex);
 
-    // Rich text: an effect-stack typewriter supplies frame-local
-    // XML. The cached scene must also be replaced when an effect is removed.
-    const char *frameXml = mlt_properties_get(properties, "_kdenlivetitle_typewriter_xml");
-    const char *cachedXml = mlt_properties_get(producer_props, "_typewriter_cached_xml");
-    if ((frameXml && (!cachedXml || std::strcmp(frameXml, cachedXml) != 0))
-        || (!frameXml && cachedXml)) {
-        force_refresh = 1;
-    }
-    if (frameXml)
-        mlt_properties_set(producer_props, "_typewriter_cached_xml", frameXml);
-    else
-        mlt_properties_clear(producer_props, "_typewriter_cached_xml");
+    QGraphicsScene *scene = prepareScene(self, frame, position, force_refresh);
 
-    // Check if user wants us to reload the image or if we need animation
+    // Check if we need to draw the image again
     bool animated = mlt_properties_get(producer_props, "_endrect") != NULL;
 
-    if (mlt_properties_get(producer_props, "_animated") != NULL || force_refresh == 1
-        || width != self->current_width || height != self->current_height || animated) {
+    if (self->drawn != self->content || width != self->current_width
+        || height != self->current_height) {
         if (!animated) {
             // Cache image only if no animation
             self->current_image = NULL;
@@ -991,79 +1099,12 @@ void drawKdenliveTitle(producer_ktitle self,
     }
     int image_size = width * height * 4;
     if (self->current_image == NULL || animated) {
-        // restore QGraphicsScene
-        QGraphicsScene *scene = static_cast<QGraphicsScene *>(
-            mlt_properties_get_data(producer_props, "qscene", NULL));
         self->current_alpha = NULL;
+        self->drawn = self->content;
 
-        if (force_refresh == 1 && scene) {
-            scene = NULL;
-            mlt_properties_set_data(producer_props, "qscene", NULL, 0, NULL, NULL);
-        }
-        f_mutex.lock();
-        if (scene == NULL) {
-            scene = new QGraphicsScene();
-            scene->setItemIndexMethod(QGraphicsScene::NoIndex);
-            scene->setSceneRect(0,
-                                0,
-                                mlt_properties_get_int(properties, "width"),
-                                mlt_properties_get_int(properties, "height"));
-            if (frameXml) {
-                loadFromXml(self,
-                            scene,
-                            frameXml,
-                            mlt_properties_get(producer_props, "templatetext"));
-            } else if (mlt_properties_get(producer_props, "resource")
-                       && mlt_properties_get(producer_props, "resource")[0] != '\0') {
-                // The title has a resource property, so we read all properties from the resource.
-                // Do not serialize the xmldata
-                loadFromXml(self,
-                            scene,
-                            mlt_properties_get(producer_props, "_xmldata"),
-                            mlt_properties_get(producer_props, "templatetext"));
-            } else {
-                // The title has no resource, all data should be serialized
-                loadFromXml(self,
-                            scene,
-                            mlt_properties_get(producer_props, "xmldata"),
-                            mlt_properties_get(producer_props, "templatetext"));
-            }
-            mlt_properties_set_data(producer_props,
-                                    "qscene",
-                                    scene,
-                                    0,
-                                    (mlt_destructor) qscene_delete,
-                                    NULL);
-        }
-        f_mutex.unlock();
-
-        QRectF start = stringToRect(QString(mlt_properties_get(producer_props, "_startrect")));
-        QRectF end = stringToRect(QString(mlt_properties_get(producer_props, "_endrect")));
+        QRectF start, end;
+        titleRects(producer_props, &start, &end);
         const QRectF source(0, 0, width, height);
-
-        if (start.isNull()) {
-            start = QRectF(0,
-                           0,
-                           mlt_properties_get_int(producer_props, "meta.media.width"),
-                           mlt_properties_get_int(producer_props, "meta.media.height"));
-        }
-
-        // Effects
-        QList<QGraphicsItem *> items = scene->items();
-        PlainTextItem *titem = NULL;
-        for (int i = 0; i < items.count(); i++) {
-            if (auto *rich = dynamic_cast<RichTextReveal::Item *>(items.at(i))) {
-                rich->setFrame(qint64(position));
-            }
-            titem = dynamic_cast<PlainTextItem *>(items.at(i));
-            if (titem && !titem->data(0).isNull()) {
-                int itemId = titem->data(0).toInt();
-                std::shared_ptr<TypeWriter> ptr = scene->property(QString::number(itemId).toLatin1())
-                                                      .value<std::shared_ptr<TypeWriter>>();
-                titem->updateText(ptr->render(position).c_str());
-                titem->updateShadows();
-            }
-        }
 
         //must be extracted from kdenlive title
         self->rgba_image = (uint8_t *) mlt_pool_alloc(image_size);
@@ -1207,4 +1248,111 @@ void drawKdenliveTitle(producer_ktitle self,
     pthread_mutex_unlock(&self->mutex);
     mlt_properties_set_int(properties, "width", self->current_width);
     mlt_properties_set_int(properties, "height", self->current_height);
+}
+
+int publishKdenliveTitle(producer_ktitle self,
+                         mlt_frame frame,
+                         mlt_image_format requested,
+                         int width,
+                         int height,
+                         double position,
+                         int force_refresh,
+                         uint8_t **image,
+                         mlt_image_format *format)
+{
+    const placebo_compose *gpu = placebo_compose_wanted(frame, requested);
+    mlt_properties producer_props = MLT_PRODUCER_PROPERTIES(&self->parent);
+    mlt_profile profile = mlt_service_profile(MLT_PRODUCER_SERVICE(&self->parent));
+
+    if (!gpu || width < 1 || height < 1) {
+        return 1;
+    }
+
+    pthread_mutex_lock(&self->mutex);
+    QGraphicsScene *scene = prepareScene(self, frame, position, force_refresh);
+    QRectF start, end;
+    titleRects(producer_props, &start, &end);
+    const bool scroll = !end.isNull();
+    const bool stale = !self->gpu_texture || self->gpu_drawn != self->content
+                       || self->gpu_scroll != scroll || self->gpu_width != width
+                       || self->gpu_height != height;
+    double x = 0;
+    double y = 0;
+
+    if (scroll) {
+        // A title that also zooms, or one shown in fields, is drawn for every frame.
+        if (start.size() != end.size() || start.isEmpty() || (profile && !profile->progressive)) {
+            pthread_mutex_unlock(&self->mutex);
+            return 1;
+        }
+        const double scale_x = width / start.width();
+        const double scale_y = height / start.height();
+        const QRectF path = start.united(end);
+        if (stale) {
+            const double w = ceil(path.width() * scale_x);
+            const double h = ceil(path.height() * scale_y);
+            releaseKdenliveTitle(self);
+            // The GPU refuses larger ones, so do not draw them for nothing.
+            if (w <= 16384 && h <= 16384 && w * h <= 32 << 20) {
+                QImage img(int(w), int(h), QImage::Format_RGBA8888);
+                img.fill(0);
+                QPainter painter(&img);
+                painter.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
+                scene->render(&painter,
+                              QRectF(0, 0, w, h),
+                              QRectF(path.x(), path.y(), w / scale_x, h / scale_y),
+                              Qt::IgnoreAspectRatio);
+                painter.end();
+                self->gpu_texture = gpu->texture_new(img.constBits(), img.width(), img.height());
+            }
+        }
+        const mlt_position anim_out = mlt_properties_get_position(producer_props, "_animation_out");
+        double percentage = 0;
+        if (position > anim_out)
+            percentage = 1;
+        else if (position && anim_out)
+            percentage = position / anim_out;
+        const QPointF moved = start.topLeft() + (end.topLeft() - start.topLeft()) * percentage
+                              - path.topLeft();
+        x = moved.x() * scale_x;
+        y = moved.y() * scale_y;
+    } else if (stale) {
+        pthread_mutex_unlock(&self->mutex);
+        drawKdenliveTitle(self, frame, requested, width, height, position, 0);
+        pthread_mutex_lock(&self->mutex);
+        releaseKdenliveTitle(self);
+        if (self->current_image) {
+            self->gpu_texture = gpu->texture_new(self->rgba_image, width, height);
+        }
+    }
+
+    int error = 1;
+    if (self->gpu_texture) {
+        self->gpu_drawn = self->content;
+        self->gpu_scroll = scroll;
+        self->gpu_width = width;
+        self->gpu_height = height;
+        error = gpu->texture_publish(frame,
+                                     self->gpu_texture,
+                                     x,
+                                     y,
+                                     width,
+                                     height,
+                                     requested,
+                                     image,
+                                     format);
+    }
+    pthread_mutex_unlock(&self->mutex);
+    return error;
+}
+
+void releaseKdenliveTitle(producer_ktitle self)
+{
+    if (self->gpu_texture) {
+        const placebo_compose *gpu = static_cast<const placebo_compose *>(
+            mlt_properties_get_data(mlt_global_properties(), PLACEBO_COMPOSE_PROPERTY, NULL));
+        if (gpu)
+            gpu->texture_free(self->gpu_texture);
+        self->gpu_texture = NULL;
+    }
 }

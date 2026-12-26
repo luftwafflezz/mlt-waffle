@@ -79,27 +79,36 @@ static int producer_get_image(mlt_frame frame,
 
     mlt_service_lock(MLT_PRODUCER_SERVICE(producer));
 
-    /* Allocate the image */
+    int force_refresh = 0;
     if (mlt_properties_get_int(producer_props, "force_reload")) {
         if (mlt_properties_get_int(producer_props, "force_reload") > 1)
             read_xml(producer_props);
         mlt_properties_set_int(producer_props, "force_reload", 0);
-        drawKdenliveTitle(self,
-                          frame,
-                          *format,
-                          *width,
-                          *height,
-                          mlt_frame_original_position(frame),
-                          1);
-    } else {
-        drawKdenliveTitle(self,
-                          frame,
-                          *format,
-                          *width,
-                          *height,
-                          mlt_frame_original_position(frame),
-                          0);
+        force_refresh = 1;
     }
+    if (!publishKdenliveTitle(self,
+                              frame,
+                              *format,
+                              *width,
+                              *height,
+                              mlt_frame_original_position(frame),
+                              force_refresh,
+                              buffer,
+                              format)) {
+        *width = mlt_properties_get_int(properties, "width");
+        *height = mlt_properties_get_int(properties, "height");
+        mlt_service_unlock(MLT_PRODUCER_SERVICE(producer));
+        return 0;
+    }
+
+    /* Allocate the image */
+    drawKdenliveTitle(self,
+                      frame,
+                      *format,
+                      *width,
+                      *height,
+                      mlt_frame_original_position(frame),
+                      force_refresh);
     // Get width and height (may have changed during the refresh)
     *width = mlt_properties_get_int(properties, "width");
     *height = mlt_properties_get_int(properties, "height");
@@ -186,6 +195,7 @@ static int producer_get_frame(mlt_producer producer, mlt_frame_ptr frame, int in
 static void producer_close(mlt_producer producer)
 {
     producer_ktitle self = producer->child;
+    releaseKdenliveTitle(self);
     pthread_mutex_destroy(&self->mutex);
     producer->close = NULL;
     mlt_service_cache_purge(MLT_PRODUCER_SERVICE(producer));

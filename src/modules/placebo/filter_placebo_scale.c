@@ -378,8 +378,20 @@ static int filter_get_image(mlt_frame frame,
         return 1;
     }
 
+    /* A compositor asks for transparent padding, and then the picture's own
+       transparency is kept too. */
+    int resize_alpha = 255;
+    int keep_alpha = has_rect
+                     || (mlt_frame_get_resize_alpha(frame, &resize_alpha) && !resize_alpha);
+    int source_opaque = visible
+                        && (is_tex ? placebo_tex_is_opaque(placebo_image_get_tex(*image))
+                                   : src.repr.alpha == PL_ALPHA_NONE);
+    int covers = visible && dst_crop.x0 <= 0.f && dst_crop.y0 <= 0.f && dst_crop.x1 >= (float) out_w
+                 && dst_crop.y1 >= (float) out_h;
+    placebo_tex_set_opaque(dst_tex, keep_alpha ? source_opaque && covers : 1);
+
     struct pl_frame pl_dst = placebo_rgba_frame(dst_tex, &dst_color);
-    if (has_rect) {
+    if (keep_alpha) {
         const float transparent[4] = {0.f, 0.f, 0.f, 0.f};
         pl_frame_clear_rgba(gpu, &pl_dst, transparent);
     } else {
@@ -392,7 +404,7 @@ static int filter_get_image(mlt_frame frame,
 
     if (visible) {
         struct pl_render_params params = placebo_render_params(frame);
-        if (has_rect) {
+        if (keep_alpha) {
             placebo_render_params_preserve_alpha(&params);
         } else {
             /* Default background composites partial alpha onto black. Letterbox

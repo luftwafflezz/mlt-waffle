@@ -142,6 +142,7 @@ static int upload_tex(mlt_frame frame,
                       mlt_image_format published,
                       int width,
                       int height,
+                      int opaque,
                       pl_gpu gpu,
                       pl_fmt rgba_fmt)
 {
@@ -171,6 +172,7 @@ static int upload_tex(mlt_frame frame,
         placebo_render_unlock();
         return 1;
     }
+    placebo_tex_set_opaque(tex, opaque);
     placebo_render_unlock();
 
     log_conversion(src_format, "cpu", published, rgba_fmt->name);
@@ -566,6 +568,14 @@ int placebo_convert_image(mlt_frame frame,
                 source->frame = frame;
             }
         }
+        int opaque = 0;
+        if (*format == mlt_image_rgba || *format == mlt_image_rgba64) {
+            struct mlt_image_s pixels;
+            mlt_image_set_values(&pixels, *image, *format, width, height);
+            opaque = mlt_image_is_opaque(&pixels);
+        } else {
+            opaque = !mlt_frame_get_alpha(frame);
+        }
         preserve_cpu_color_metadata(frame, *format, height);
         pl_fmt upload_fmt = rgba8;
         if (placebo_is_high_depth_yuv(*format)) {
@@ -591,6 +601,7 @@ int placebo_convert_image(mlt_frame frame,
                           request == PLACEBO_REQUEST_EXTERNAL ? mlt_image_vulkan : mlt_image_private,
                           width,
                           height,
+                          opaque,
                           gpu,
                           upload_fmt);
     }

@@ -5,7 +5,9 @@ if(NOT libplacebo_FOUND)
 endif()
 
 add_library(mltplacebo MODULE
+  blend_modes.h
   color_space.c color_space.h
+  compose.c compose_api.h
   convert.c convert.h
   deinterlace.c
   deinterlace.h

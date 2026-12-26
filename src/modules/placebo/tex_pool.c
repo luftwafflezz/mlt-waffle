@@ -52,7 +52,8 @@ typedef struct
     struct pl_tex_params key; /* as requested, not as libplacebo adjusted it */
     size_t size;
     int64_t used; /* now_ms() when it was last acquired or returned */
-    int busy;
+    int busy;     /* number of owners, 0 when idle */
+    int opaque;   /* the contents have no transparency */
     int orphan; /* the pool let go of it while it was in use */
     VkSemaphore sem;
     uint64_t sem_value;
@@ -186,6 +187,7 @@ pl_tex placebo_tex_acquire(pl_gpu gpu, const struct pl_tex_params *params)
         pool_entry *entry = s_entries[i];
         if (!entry->busy && same_params(&entry->key, params)) {
             entry->busy = 1;
+            entry->opaque = 0;
             entry->used = now_ms();
             return entry->tex;
         }
@@ -235,6 +237,11 @@ void placebo_tex_recycle(pl_gpu gpu, pl_tex *tex)
 
     if (!tex || !*tex)
         return;
+    if (entry && entry->busy > 1) {
+        entry->busy--;
+        *tex = NULL;
+        return;
+    }
     if (entry && entry->orphan) {
         /* The GPU it belonged to is gone, and with it the need for the entry. */
         free_entry(entry);
@@ -251,6 +258,38 @@ void placebo_tex_recycle(pl_gpu gpu, pl_tex *tex)
     entry->used = now_ms();
     *tex = NULL;
     enforce_cap(gpu);
+}
+
+int placebo_tex_ref(pl_tex tex)
+{
+    pool_entry *entry = entry_of(tex);
+
+    if (!entry || entry->orphan || !entry->busy)
+        return 0;
+    entry->busy++;
+    return 1;
+}
+
+int placebo_tex_is_shared(pl_tex tex)
+{
+    pool_entry *entry = entry_of(tex);
+
+    return entry && entry->busy > 1;
+}
+
+void placebo_tex_set_opaque(pl_tex tex, int opaque)
+{
+    pool_entry *entry = entry_of(tex);
+
+    if (entry)
+        entry->opaque = opaque;
+}
+
+int placebo_tex_is_opaque(pl_tex tex)
+{
+    pool_entry *entry = entry_of(tex);
+
+    return entry && entry->opaque;
 }
 
 /* A timeline semaphore's current value, read through functions resolved once per

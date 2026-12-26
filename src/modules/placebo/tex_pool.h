@@ -64,6 +64,21 @@ pl_tex placebo_tex_acquire_work(pl_gpu gpu, int w, int h, pl_fmt fmt, int use);
    gone: the texture itself is then lost, but the pool's record of it is freed. */
 void placebo_tex_recycle(pl_gpu gpu, pl_tex *tex);
 
+/* Add an owner to a texture from the pool, so that several frames can show the
+   same one. Each owner gives it back with placebo_tex_recycle, and it becomes
+   idle after the last one. A shared texture must not be written to or held for
+   another Vulkan user. Returns 0 when the texture did not come from the pool,
+   and then nothing was added. */
+int placebo_tex_ref(pl_tex tex);
+
+/* Non-zero when the texture has more than one owner. */
+int placebo_tex_is_shared(pl_tex tex);
+
+/* Whether the contents are known to have no transparency. An acquired texture
+   starts as not known, so whoever fills it has to say so. */
+void placebo_tex_set_opaque(pl_tex tex, int opaque);
+int placebo_tex_is_opaque(pl_tex tex);
+
 /* The timeline semaphore that goes with this texture while it is shared with
    another Vulkan user. It is created on first use and then kept with the
    texture, because libplacebo may still wait on it when the texture is reused.

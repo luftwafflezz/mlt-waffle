@@ -153,25 +153,26 @@ public:
         document()->setUndoRedoEnabled(false);
     }
     bool animated() const { return m_native; }
-    void setFrame(qint64 frame)
+    // Returns whether other characters are visible than before.
+    bool setFrame(qint64 frame)
     {
-        if (m_native)
-            setVisibleCharacters(m_schedule.visible(frame));
+        return m_native && setVisibleCharacters(m_schedule.visible(frame));
     }
-    void setVisibleCharacters(int count)
+    bool setVisibleCharacters(int count)
     {
         count = std::max(0, std::min(m_total, count));
         // Never display half a surrogate, combining sequence, or emoji cluster.
         if (count == m_visible)
-            return;
+            return false;
         QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, m_text);
         finder.setPosition(count);
         if (!finder.isAtBoundary())
             count = int(std::max<qsizetype>(0, finder.toPreviousBoundary()));
-        if (count != m_visible) {
-            m_visible = count;
-            update(); // Also invalidates the attached shadow effect's source.
-        }
+        if (count == m_visible)
+            return false;
+        m_visible = count;
+        update(); // Also invalidates the attached shadow effect's source.
+        return true;
     }
 
 protected:
