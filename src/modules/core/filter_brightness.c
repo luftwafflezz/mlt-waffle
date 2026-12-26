@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "../placebo/compose_api.h"
 #include <framework/mlt_filter.h>
 #include <framework/mlt_frame.h>
 #include <framework/mlt_image.h>
@@ -187,6 +188,38 @@ static int filter_get_image(mlt_frame frame,
             double end = fabs(mlt_properties_get_double(properties, "end"));
             level += (end - level) * mlt_filter_get_progress(filter, frame);
         }
+    }
+
+    // A GPU caller gets the same result from a shader. This is also how clips and
+    // titles fade in and out.
+    const placebo_compose *gpu = placebo_compose_wanted(frame, *format);
+    if (gpu) {
+        const mlt_image_format requested = *format;
+        alpha_level = mlt_properties_exists(properties, "alpha")
+                          ? mlt_properties_anim_get_double(properties, "alpha", position, length)
+                          : 1.0;
+        if (alpha_level < 0.0)
+            alpha_level = level;
+        if (level == 1.0 && alpha_level == 1.0)
+            return mlt_frame_get_image(frame, image, format, width, height, writable);
+        const float params[] = {level, alpha_level};
+        int error = gpu->get_image(frame, image, format, width, height);
+        if (!error
+            && !gpu->shader(frame,
+                            "vec4 effect(ivec2 p) {                        \n"
+                            "    return clamp(source(p) * vec4(vec3(P0), P1), 0.0, 1.0);\n"
+                            "}                                             \n",
+                            1,
+                            params,
+                            2,
+                            0,
+                            alpha_level >= 1.0,
+                            requested,
+                            image,
+                            format))
+            return 0;
+        // The frame keeps the image it got, and converts it below.
+        *format = mlt_image_rgba;
     }
 
     // Do not cause an image conversion unless there is real work to do.

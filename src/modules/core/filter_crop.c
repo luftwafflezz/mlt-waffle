@@ -136,6 +136,11 @@ static int filter_get_image(mlt_frame frame,
             // Keep the bit depth
             requested_format = mlt_image_rgba64;
             break;
+        case mlt_image_private:
+        case mlt_image_vulkan:
+            // A texture has no pixels to copy.
+            requested_format = mlt_image_rgba;
+            break;
         default:
             break;
         }

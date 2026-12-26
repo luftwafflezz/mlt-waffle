@@ -93,7 +93,9 @@ static int filter_get_image(mlt_frame frame,
         }
         mlt_service_unlock(MLT_FILTER_SERVICE(filter));
 
-        // Get frozen image
+        // Get frozen image. It is copied, so it cannot stay on the GPU.
+        if (mlt_image_format_is_gpu(*format))
+            *format = mlt_image_rgba;
         uint8_t *buffer = NULL;
         int error = mlt_frame_get_image(freeze_frame, &buffer, format, width, height, 1);
 

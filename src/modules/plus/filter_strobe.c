@@ -56,7 +56,7 @@ static int filter_get_image(mlt_frame frame,
         return mlt_frame_get_image(frame, image, format, width, height, 0);
     }
 
-    if (*format == mlt_image_movit || *format == mlt_image_opengl_texture)
+    if (mlt_image_format_is_gpu(*format))
         *format = mlt_image_rgba;
     int error = mlt_frame_get_image(frame, image, format, width, height, 1);
     if (error) {

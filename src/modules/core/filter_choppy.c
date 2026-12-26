@@ -39,6 +39,9 @@ static int get_image(mlt_frame frame,
     int amount = mlt_properties_anim_get_int(properties, "amount", position, length) + 1;
 
     if (amount > 1) {
+        // The image is copied, so it cannot stay on the GPU.
+        if (mlt_image_format_is_gpu(*format))
+            *format = mlt_image_rgba;
         mlt_service_lock(MLT_FILTER_SERVICE(filter));
         mlt_frame cloned_frame = mlt_properties_get_data(properties, "cloned_frame", NULL);
         mlt_position cloned_pos = mlt_frame_get_position(cloned_frame);
