@@ -514,6 +514,10 @@ public:
         int64_t duration = 0;
         int64_t playtime = mlt_properties_get_int(consumer_props, "video_delay") * 1000;
         struct timespec tm = {0, 100000};
+        // How many finished frames may wait for their time
+        const int video_queue = mlt_properties_get(consumer_props, "video_queue")
+                                    ? MAX(mlt_properties_get_int(consumer_props, "video_queue"), 1)
+                                    : 15;
         //	int last_position = -1;
 
         pthread_mutex_lock(&refresh_mutex);
@@ -561,7 +565,7 @@ public:
                 // Set playtime for this frame in microseconds
                 mlt_properties_set_int64(properties, "playtime", playtime);
 
-                while (running && speed != 0 && mlt_deque_count(queue) > 15)
+                while (running && speed != 0 && mlt_deque_count(queue) > video_queue)
                     nanosleep(&tm, nullptr);
 
                 // Push this frame to the back of the video queue
