@@ -278,6 +278,9 @@ static enum slot_result render_slot(pl_gpu gpu,
     if (request->params.max_content_nits > 0)
         src.color.hdr.max_luma = (float) request->params.max_content_nits;
 
+    if (request->params.keep_sdr_primaries && !pl_color_transfer_is_hdr(src.color.transfer))
+        src.color.primaries = PL_COLOR_PRIM_BT_709;
+
     struct pl_color_space dst_color = {0};
     dst_color.primaries = PL_COLOR_PRIM_BT_709;
     dst_color.transfer = PL_COLOR_TRC_SCRGB;

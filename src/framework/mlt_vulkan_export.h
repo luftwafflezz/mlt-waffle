@@ -41,13 +41,17 @@
  * peak. Zero leaves out-of-range samples clipped so an SDR shader can tone map
  * the same image. max_display_nits and max_content_nits are 0 for the default
  * (about 1000 nits for the display, and the source metadata for the content).
+ * keep_sdr_primaries is non-zero to not convert the primaries of an SDR image to
+ * BT.709, which matches how the CPU image conversions treat it.
  */
+#define MLT_VULKAN_EXPORT_KEEP_SDR_PRIMARIES 1
 typedef struct mlt_vulkan_export_params_s
 {
     int size;
     int tone_mapping;
     int max_display_nits;
     int max_content_nits;
+    int keep_sdr_primaries;
 } mlt_vulkan_export_params;
 
 /** The binary semaphores one side uses for one exported image.
