@@ -30,7 +30,9 @@
 #include "../placebo/compose_api.h"
 #include "common.h"
 
+#include <algorithm>
 #include <math.h>
+#include <numeric>
 #include <QDebug>
 #include <QDir>
 #include <QFileInfo>
@@ -48,6 +50,7 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextOption>
+#include <QVarLengthArray>
 
 #include <framework/mlt_log.h>
 #include <QColor>
@@ -85,66 +88,198 @@ private:
     QImage m_img;
 };
 
+// Run a function for each of a number of jobs, on several threads. The threads
+// belong to MLT, and a title may be drawn from one of them, so a few jobs or a
+// call from within a job run here.
+template<typename Function>
+static void runJobs(int jobs, const Function &function)
+{
+    static thread_local bool busy = false;
+    if (jobs < 2 || busy) {
+        for (int job = 0; job < jobs; job++) {
+            function(job);
+        }
+        return;
+    }
+    mlt_slices_run_normal(
+        jobs,
+        [](int, int job, int, void *cookie) {
+            const bool outer = busy;
+            busy = true;
+            (*static_cast<const Function *>(cookie))(job);
+            busy = outer;
+            return 0;
+        },
+        const_cast<Function *>(&function));
+}
+
+// One direction of the blur: each of the lines of pixels that lie step apart is
+// smoothed along its length, and count of them lie across apart.
+static void blurLines(
+    uchar *first, qsizetype step, int length, qsizetype across, int count, int alpha)
+{
+    QVarLengthArray<int, 4 * 256> state(4 * count);
+    for (int k = 0; k < count; k++) {
+        for (int i = 0; i < 4; i++) {
+            state[4 * k + i] = first[k * across + i] << 4;
+        }
+    }
+    for (int n = 1; n < length; n++) {
+        uchar *p = first + n * step;
+        for (int k = 0; k < count; k++, p += across) {
+            int *rgba = &state[4 * k];
+            for (int i = 0; i < 4; i++) {
+                p[i] = (rgba[i] += ((p[i] << 4) - rgba[i]) * alpha / 16) >> 4;
+            }
+        }
+    }
+}
+
 void blur(QImage &image, int radius)
 {
     int tab[] = {14, 10, 8, 6, 5, 5, 4, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2};
     int alpha = (radius < 1) ? 16 : (radius > 17) ? 1 : tab[radius - 1];
 
-    int r1 = 0;
-    int r2 = image.height() - 1;
-    int c1 = 0;
-    int c2 = image.width() - 1;
+    const int width = image.width();
+    const int height = image.height();
+    const qsizetype bpl = image.bytesPerLine();
+    uchar *bits = image.bits();
+    if (!bits) {
+        return;
+    }
+    // Down, right, up and left. Lines do not depend on each other.
+    const int columns = 256;
+    const int rows = 16;
+    const auto vertical = [&](uchar *from, qsizetype step) {
+        runJobs((width + columns - 1) / columns, [&](int job) {
+            const int x = job * columns;
+            blurLines(from + x * 4, step, height, 4, qMin(columns, width - x), alpha);
+        });
+    };
+    const auto horizontal = [&](uchar *from, qsizetype step) {
+        runJobs((height + rows - 1) / rows, [&](int job) {
+            const int end = qMin((job + 1) * rows, height);
+            for (int y = job * rows; y < end; y++) {
+                blurLines(from + y * bpl, step, width, 0, 1, alpha);
+            }
+        });
+    };
+    vertical(bits, bpl);
+    horizontal(bits, 4);
+    vertical(bits + (height - 1) * bpl, -bpl);
+    horizontal(bits + (width - 1) * 4, -4);
+}
 
-    int bpl = image.bytesPerLine();
-    int rgba[4];
-    unsigned char *p;
+// Split a path at every place where the pen is lifted.
+static QVector<QPainterPath> subpaths(const QPainterPath &path)
+{
+    QVector<QPainterPath> result;
+    for (int i = 0; i < path.elementCount(); i++) {
+        const QPainterPath::Element &e = path.elementAt(i);
+        if (e.isMoveTo()) {
+            result << QPainterPath(QPointF(e.x, e.y));
+        } else if (e.isLineTo()) {
+            result.last().lineTo(e.x, e.y);
+        } else if (e.isCurveTo() && i + 2 < path.elementCount()) {
+            const QPainterPath::Element &c = path.elementAt(i + 1);
+            const QPainterPath::Element &end = path.elementAt(i + 2);
+            result.last().cubicTo(e.x, e.y, c.x, c.y, end.x, end.y);
+            i += 2;
+        }
+    }
+    return result;
+}
 
-    int i1 = 0;
-    int i2 = 3;
+// Draw the outline and then the inside of some text. Letters that do not touch
+// each other are drawn at the same time, which gives the same pixels: the image
+// is cut into columns, and nothing crosses from one to the next.
+static void paintText(QPainter *painter,
+                      const QPainterPath &path,
+                      const QPainterPath &outline,
+                      const QPen *pen,
+                      const QBrush &brush)
+{
+    struct Part
+    {
+        QPainterPath path;
+        bool isOutline;
+        double left;
+        double right;
+    };
+    QImage *image = nullptr;
+    QVector<Part> parts;
+    const int enough = 8;
 
-    for (int col = c1; col <= c2; col++) {
-        p = image.scanLine(r1) + col * 4;
-        for (int i = i1; i <= i2; i++)
-            rgba[i] = p[i] << 4;
-
-        p += bpl;
-        for (int j = r1; j < r2; j++, p += bpl)
-            for (int i = i1; i <= i2; i++)
-                p[i] = (rgba[i] += ((p[i] << 4) - rgba[i]) * alpha / 16) >> 4;
+    if (painter->device() && painter->device()->devType() == QInternal::Image
+        && painter->compositionMode() == QPainter::CompositionMode_SourceOver
+        && !painter->hasClipping()) {
+        image = static_cast<QImage *>(painter->device());
+        const QTransform transform = painter->combinedTransform();
+        const double margin = pen ? pen->widthF() : 0;
+        const auto add = [&](const QPainterPath &whole, bool isOutline, double extra) {
+            const QVector<QPainterPath> all = subpaths(whole);
+            for (const QPainterPath &sub : all) {
+                const QRectF box = transform.mapRect(
+                    sub.controlPointRect().adjusted(-extra, -extra, extra, extra));
+                parts << Part{sub, isOutline, floor(box.left()) - 2, ceil(box.right()) + 2};
+            }
+        };
+        if (transform.isAffine() && image->devicePixelRatio() == 1.0) {
+            if (pen) {
+                add(outline, true, margin);
+            }
+            add(path, false, 0);
+        }
     }
 
-    for (int row = r1; row <= r2; row++) {
-        p = image.scanLine(row) + c1 * 4;
-        for (int i = i1; i <= i2; i++)
-            rgba[i] = p[i] << 4;
-
-        p += 4;
-        for (int j = c1; j < c2; j++, p += 4)
-            for (int i = i1; i <= i2; i++)
-                p[i] = (rgba[i] += ((p[i] << 4) - rgba[i]) * alpha / 16) >> 4;
+    // Parts that share columns stay together, in the order they came in.
+    QVector<int> order(parts.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return parts[a].left < parts[b].left;
+    });
+    QVector<QVector<int>> groups;
+    double right = 0;
+    for (int index : std::as_const(order)) {
+        if (groups.isEmpty() || parts[index].left >= right) {
+            groups << QVector<int>();
+            right = parts[index].right;
+        }
+        groups.last() << index;
+        right = qMax(right, parts[index].right);
+    }
+    if (groups.size() < 2 || parts.size() < enough) {
+        if (pen) {
+            painter->strokePath(outline, *pen);
+        }
+        painter->fillPath(path, brush);
+        return;
     }
 
-    for (int col = c1; col <= c2; col++) {
-        p = image.scanLine(r2) + col * 4;
-        for (int i = i1; i <= i2; i++)
-            rgba[i] = p[i] << 4;
-
-        p -= bpl;
-        for (int j = r1; j < r2; j++, p -= bpl)
-            for (int i = i1; i <= i2; i++)
-                p[i] = (rgba[i] += ((p[i] << 4) - rgba[i]) * alpha / 16) >> 4;
-    }
-
-    for (int row = r1; row <= r2; row++) {
-        p = image.scanLine(row) + c2 * 4;
-        for (int i = i1; i <= i2; i++)
-            rgba[i] = p[i] << 4;
-
-        p -= 4;
-        for (int j = c1; j < c2; j++, p -= 4)
-            for (int i = i1; i <= i2; i++)
-                p[i] = (rgba[i] += ((p[i] << 4) - rgba[i]) * alpha / 16) >> 4;
-    }
+    uchar *bits = const_cast<uchar *>(image->constBits());
+    const QTransform transform = painter->combinedTransform();
+    const QPainter::RenderHints hints = painter->renderHints();
+    const double opacity = painter->opacity();
+    runJobs(groups.size(), [&](int job) {
+        QPainterPath inside, around;
+        inside.setFillRule(path.fillRule());
+        around.setFillRule(outline.fillRule());
+        QVector<int> group = groups[job];
+        std::sort(group.begin(), group.end());
+        for (int index : std::as_const(group)) {
+            (parts[index].isOutline ? around : inside).addPath(parts[index].path);
+        }
+        QImage view(bits, image->width(), image->height(), image->bytesPerLine(), image->format());
+        QPainter p(&view);
+        p.setRenderHints(p.renderHints(), false);
+        p.setRenderHints(hints);
+        p.setTransform(transform);
+        p.setOpacity(opacity);
+        if (pen) {
+            p.strokePath(around, *pen);
+        }
+        p.fillPath(inside, brush);
+    });
 }
 
 class PlainTextItem : public QGraphicsItem
@@ -247,10 +382,12 @@ public:
         if (!m_shadow.isNull()) {
             painter->drawImage(m_shadowOffset, m_shadow);
         }
-        if (m_outline > 0) {
-            painter->strokePath(m_path.simplified(), m_pen);
-        }
-        painter->fillPath(m_path, m_brush);
+        const bool outlined = m_outline > 0;
+        paintText(painter,
+                  m_path,
+                  outlined ? m_path.simplified() : QPainterPath(),
+                  outlined ? &m_pen : nullptr,
+                  m_brush);
     }
 
     void addShadow(QStringList params)
