@@ -554,12 +554,39 @@ static int publish_vulkan(
     return 0;
 }
 
-int placebo_frame_publish_tex(mlt_frame frame,
-                              pl_tex tex,
-                              mlt_image_format requested,
-                              uint8_t **image,
-                              mlt_image_format *format,
-                              mlt_color_trc color_trc)
+/* The image of a frame may belong to a frame of a clip below it, and that one
+   lives until the output frame has been shown. */
+static void release_image_sources(mlt_frame frame)
+{
+    mlt_frame owner = frame;
+
+    for (;;) {
+        mlt_properties props = MLT_FRAME_PROPERTIES(owner);
+        mlt_frame source = mlt_properties_get_data(props, "_image_source", NULL);
+
+        mlt_properties_clear(props, "_image_source");
+        if (!source || source == frame)
+            return;
+        if (mlt_image_format_is_gpu(mlt_properties_get_int(MLT_FRAME_PROPERTIES(source), "format")))
+            mlt_frame_set_image(source, NULL, 0, NULL);
+        owner = source;
+    }
+}
+
+void placebo_frame_release_image(mlt_frame frame)
+{
+    if (mlt_image_format_is_gpu(mlt_properties_get_int(MLT_FRAME_PROPERTIES(frame), "format"))) {
+        mlt_frame_set_image(frame, NULL, 0, NULL);
+        release_image_sources(frame);
+    }
+}
+
+static int publish_tex(mlt_frame frame,
+                       pl_tex tex,
+                       mlt_image_format requested,
+                       uint8_t **image,
+                       mlt_image_format *format,
+                       mlt_color_trc color_trc)
 {
     pl_gpu gpu = placebo_gpu_get();
 
@@ -579,4 +606,18 @@ int placebo_frame_publish_tex(mlt_frame frame,
     }
     mlt_properties_set_int(MLT_FRAME_PROPERTIES(frame), "color_trc", color_trc);
     return 0;
+}
+
+int placebo_frame_publish_tex(mlt_frame frame,
+                              pl_tex tex,
+                              mlt_image_format requested,
+                              uint8_t **image,
+                              mlt_image_format *format,
+                              mlt_color_trc color_trc)
+{
+    int error = publish_tex(frame, tex, requested, image, format, color_trc);
+
+    if (!error)
+        release_image_sources(frame);
+    return error;
 }

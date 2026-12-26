@@ -667,4 +667,5 @@ const placebo_compose placebo_compose_table = {
     .texture_publish = compose_texture_publish,
     .color = compose_color,
     .shader = compose_shader,
+    .release = placebo_frame_release_image,
 };

@@ -1289,6 +1289,13 @@ static void share_image(mlt_frame dst, mlt_frame src, uint8_t *image)
 {
     share_data(MLT_FRAME_PROPERTIES(dst), "image", image, 0);
     copy_image_state(dst, src);
+    // Whoever replaces a GPU image on dst can tell its owner to let go of it early.
+    // The source frame lives as long as the image does.
+    if (image
+        && mlt_image_format_is_gpu(mlt_properties_get_int(MLT_FRAME_PROPERTIES(src), "format")))
+        mlt_properties_set_data(MLT_FRAME_PROPERTIES(dst), "_image_source", src, 0, NULL, NULL);
+    else
+        mlt_properties_clear(MLT_FRAME_PROPERTIES(dst), "_image_source");
 }
 
 /** Get an image from a source frame previously installed by

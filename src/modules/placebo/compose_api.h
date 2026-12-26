@@ -127,6 +127,9 @@ typedef struct placebo_compose_s
                   mlt_image_format requested,
                   uint8_t **image,
                   mlt_image_format *format);
+    /* Give the GPU image of a frame back early, when nothing will read it any
+       more. Otherwise it is kept until the output frame has been shown. */
+    void (*release)(mlt_frame frame);
 } placebo_compose;
 
 /* The table when this caller wants a GPU image, else NULL. */

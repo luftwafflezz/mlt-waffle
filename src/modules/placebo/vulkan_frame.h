@@ -68,4 +68,7 @@ int placebo_frame_publish_tex(mlt_frame frame,
                               mlt_image_format *format,
                               mlt_color_trc color_trc);
 
+/* Drop the GPU image of a frame, and of the frames it came from. */
+void placebo_frame_release_image(mlt_frame frame);
+
 #endif /* VULKAN_FRAME_H */

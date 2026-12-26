@@ -376,7 +376,7 @@ static int get_image(mlt_frame a_frame,
                 *width = request_width;
                 *height = request_height;
                 // Give the texture on the B frame back early.
-                mlt_frame_set_image(b_frame, NULL, 0, NULL);
+                gpu->release(b_frame);
                 return 0;
             }
         }
